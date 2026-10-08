@@ -801,15 +801,16 @@ function ActivityIndicator({
       : null
   ));
   const normalizedResolvedModel = resolvedModel.trim().toLowerCase();
-  const configuredContextWindow = activeProvider?.modelMappings.find((mapping) => (
+  const activeModelMapping = activeProvider?.modelMappings.find((mapping) => (
     mapping.providerModel.trim().toLowerCase() === normalizedResolvedModel
-  ))?.contextWindowTokens
+  ))
     ?? activeProvider?.modelMappings.find((mapping) => (
       mapping.tier.trim().toLowerCase() === _selectedModel.trim().toLowerCase()
-    ))?.contextWindowTokens;
+    ));
   const contextWindow = resolveDisplayedContextWindow(
-    configuredContextWindow,
+    activeModelMapping?.contextWindowTokens,
     resolvedModel,
+    activeModelMapping?.contextWindowOverride === true,
   );
   const inputTokens = sessionMeta.contextInputTokens || 0;
   const contextPressure = projectContextPressure(inputTokens, contextWindow);

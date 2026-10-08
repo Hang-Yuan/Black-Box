@@ -543,7 +543,7 @@ export interface ProvidersFile {
     credentialHint?: string;
     credentialState?: 'missing' | 'local_file';
     revision?: number;
-    modelMappings: { tier: string; providerModel: string; contextWindowTokens?: number }[];
+    modelMappings: { tier: string; providerModel: string; contextWindowTokens?: number; contextWindowOverride?: boolean }[];
     extraEnv?: Record<string, string>;
     proxyUrl?: string;
     preset?: string;

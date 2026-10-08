@@ -13,7 +13,7 @@ export interface ApiConfigFileV2 {
     apiFormat: ProviderApiFormat;
     authScheme?: ProviderAuthScheme;
     apiKey?: string;
-    modelMappings: { tier: string; model: string; contextWindowTokens?: number }[];
+    modelMappings: { tier: string; model: string; contextWindowTokens?: number; contextWindowOverride?: boolean }[];
     extra_env?: Record<string, string>;
   };
 }
@@ -39,6 +39,7 @@ export function exportProvider(provider: ApiProvider): string {
           tier: m.tier,
           model: m.providerModel,
           ...(m.contextWindowTokens ? { contextWindowTokens: m.contextWindowTokens } : {}),
+          ...(m.contextWindowOverride ? { contextWindowOverride: true } : {}),
         })),
       ...(provider.extraEnv && Object.keys(provider.extraEnv).length > 0
         ? { extra_env: provider.extraEnv }
@@ -146,6 +147,7 @@ export function parseAndValidate(
     tier: 'fable' | 'opus' | 'sonnet' | 'haiku';
     providerModel: string;
     contextWindowTokens?: number;
+    contextWindowOverride?: boolean;
   }[] = [];
   for (const item of rawMappings) {
     if (typeof item !== 'object' || item === null) {
@@ -158,16 +160,24 @@ export function parseAndValidate(
     }
     const model = String(m.model ?? m.providerModel ?? '');
     const rawContextWindow = m.contextWindowTokens;
+    const rawContextOverride = m.contextWindowOverride;
     if (
       rawContextWindow !== undefined
       && (!Number.isInteger(rawContextWindow) || Number(rawContextWindow) < 1_024 || Number(rawContextWindow) > 10_000_000)
     ) {
       return { ok: false, error: `模型 ${tier} 的 contextWindowTokens 应为 1024 到 10000000 之间的整数` };
     }
+    if (rawContextOverride !== undefined && typeof rawContextOverride !== 'boolean') {
+      return { ok: false, error: `模型 ${tier} 的 contextWindowOverride 应为布尔值` };
+    }
+    if (rawContextOverride === true && rawContextWindow === undefined) {
+      return { ok: false, error: `模型 ${tier} 的 contextWindowOverride 需要 contextWindowTokens` };
+    }
     mappings.push({
       tier: tier as 'fable' | 'opus' | 'sonnet' | 'haiku',
       providerModel: model,
       ...(rawContextWindow !== undefined ? { contextWindowTokens: Number(rawContextWindow) } : {}),
+      ...(rawContextOverride === true ? { contextWindowOverride: true } : {}),
     });
   }
 

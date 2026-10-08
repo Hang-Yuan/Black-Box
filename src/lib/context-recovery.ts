@@ -162,8 +162,9 @@ export function projectContextPressure(inputTokens: number, contextWindow: numbe
 export function resolveDisplayedContextWindow(
   configuredWindow: number | undefined,
   modelId: string,
+  explicitOverride = false,
 ): number {
-  return resolveModelContextWindow(modelId, configuredWindow);
+  return resolveModelContextWindow(modelId, configuredWindow, explicitOverride);
 }
 
 /**

@@ -1231,6 +1231,8 @@ struct ModelMapping {
     provider_model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     context_window_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_window_override: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2557,6 +2559,7 @@ mod provider_capability_tests {
                 tier: "sonnet".to_string(),
                 provider_model: "model".to_string(),
                 context_window_tokens: None,
+                context_window_override: None,
             }],
             extra_env,
             proxy_url: None,
@@ -2574,18 +2577,20 @@ mod provider_capability_tests {
                 tier: "fable".to_string(),
                 provider_model: "relay-large".to_string(),
                 context_window_tokens: Some(1_000_000),
+                context_window_override: None,
             },
             ModelMapping {
                 tier: "haiku".to_string(),
                 provider_model: "relay-small".to_string(),
                 context_window_tokens: Some(20_000),
+                context_window_override: None,
             },
         ];
         assert_eq!(
             model_mapping_context_window(&p, "relay-large"),
-            Some(1_000_000)
+            Some((1_000_000, false))
         );
-        assert_eq!(model_mapping_context_window(&p, "HAIKU"), Some(20_000));
+        assert_eq!(model_mapping_context_window(&p, "HAIKU"), Some((20_000, false)));
         assert_eq!(model_mapping_context_window(&p, "unknown"), None);
     }
 
@@ -2662,6 +2667,10 @@ mod provider_capability_tests {
             Some(1_000_000)
         );
         assert_eq!(
+            official_claude_context_window("claude-haiku-5-5"),
+            Some(1_000_000)
+        );
+        assert_eq!(
             official_claude_context_window("claude-haiku-4-5-20251001"),
             Some(200_000)
         );
@@ -2671,16 +2680,20 @@ mod provider_capability_tests {
     #[test]
     fn official_claude_capacity_wins_over_stale_provider_values() {
         assert_eq!(
-            effective_model_context_window("claude-opus-5", Some(200_000)),
+            effective_model_context_window("claude-opus-5", Some((200_000, false))),
             Some(1_000_000)
         );
         assert_eq!(
-            effective_model_context_window("claude-haiku-4-5-20251001", Some(1_000_000)),
+            effective_model_context_window("claude-haiku-4-5-20251001", Some((1_000_000, false))),
             Some(200_000)
         );
         assert_eq!(
-            effective_model_context_window("relay-small", Some(20_000)),
+            effective_model_context_window("relay-small", Some((20_000, false))),
             Some(20_000)
+        );
+        assert_eq!(
+            effective_model_context_window("claude-haiku-5-5", Some((200_000, true))),
+            Some(200_000)
         );
     }
 
@@ -3513,7 +3526,7 @@ pub(crate) fn apply_provider_model_aliases(
 fn resolve_provider_model_context_window(
     provider_id: Option<&str>,
     model_name: Option<&str>,
-) -> Result<Option<u64>, String> {
+) -> Result<Option<(u64, bool)>, String> {
     let (Some(provider_id), Some(model_name)) = (provider_id, model_name) else {
         return Ok(None);
     };
@@ -3526,7 +3539,7 @@ fn resolve_provider_model_context_window(
     Ok(model_mapping_context_window(provider, model_name))
 }
 
-fn model_mapping_context_window(provider: &ApiProvider, model_name: &str) -> Option<u64> {
+fn model_mapping_context_window(provider: &ApiProvider, model_name: &str) -> Option<(u64, bool)> {
     provider
         .model_mappings
         .iter()
@@ -3534,7 +3547,11 @@ fn model_mapping_context_window(provider: &ApiProvider, model_name: &str) -> Opt
             mapping.provider_model.eq_ignore_ascii_case(model_name)
                 || mapping.tier.eq_ignore_ascii_case(model_name)
         })
-        .and_then(|mapping| mapping.context_window_tokens)
+        .and_then(|mapping| {
+            mapping.context_window_tokens.map(|tokens| {
+                (tokens, mapping.context_window_override.unwrap_or(false))
+            })
+        })
 }
 
 fn model_id_has_release_prefix(model_name: &str, release_prefix: &str) -> bool {
@@ -3545,9 +3562,9 @@ fn model_id_has_release_prefix(model_name: &str, release_prefix: &str) -> bool {
 }
 
 /// Largest official context window for Claude model ids that Black Box knows.
-/// This remains independent of provider configuration because compatible
-/// relays commonly expose the official model id without Claude Code's `[1m]`
-/// marker.
+/// This is the automatic default because compatible relays commonly expose
+/// the official model id without Claude Code's `[1m]` marker. Explicit relay
+/// overrides may replace it.
 fn official_claude_context_window(model_name: &str) -> Option<u64> {
     const STANDARD: u64 = 200_000;
     const EXTENDED: u64 = 1_000_000;
@@ -3564,6 +3581,7 @@ fn official_claude_context_window(model_name: &str) -> Option<u64> {
         "claude-fable-5",
         "claude-opus-5",
         "claude-sonnet-5",
+        "claude-haiku-5-5",
         "claude-opus-4-6",
         "claude-opus-4-7",
         "claude-opus-4-8",
@@ -3589,8 +3607,16 @@ fn official_claude_context_window(model_name: &str) -> Option<u64> {
     None
 }
 
-fn effective_model_context_window(model_name: &str, configured_window: Option<u64>) -> Option<u64> {
-    official_claude_context_window(model_name).or(configured_window)
+fn effective_model_context_window(
+    model_name: &str,
+    configured_window: Option<(u64, bool)>,
+) -> Option<u64> {
+    let official_window = official_claude_context_window(model_name);
+    match configured_window {
+        Some((tokens, true)) => Some(tokens),
+        Some((tokens, false)) => official_window.or(Some(tokens)),
+        None => official_window,
+    }
 }
 
 fn configured_context_window_env(model_name: &str, context_window: u64) -> Vec<(String, String)> {
@@ -4094,9 +4120,9 @@ async fn start_claude_session(
     );
 
     // Claude Code owns automatic compaction. Black Box supplies the largest
-    // official capacity for recognized Claude releases because relay model ids
-    // commonly omit the optional `[1m]` marker. Unknown proxy aliases keep the
-    // capacity configured on their provider mapping.
+    // official capacity for recognized Claude releases unless the user set an
+    // explicit relay override. Unknown proxy aliases keep their configured
+    // capacity even when the mapping predates the override marker.
     let configured_context_window = resolve_provider_model_context_window(
         params.provider_id.as_deref(),
         params.model.as_deref(),

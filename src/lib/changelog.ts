@@ -19,6 +19,19 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.84', date: '2026-10-08',
+    highlights: {
+      zh: [
+        'Haiku 5.5 自动采用 1M 上下文；API 配置中也可手动填写服务商实际支持的容量，清空后恢复自动值',
+        '切换模型时清除旧容量，自动识别到同一模型时保留手动值；运行时与会话容量显示使用同一配置',
+      ],
+      en: [
+        'Haiku 5.5 defaults to a 1M context window; API settings also allow a relay-specific capacity and revert to automatic detection when cleared',
+        'Changing models clears the old capacity, while rediscovering the same model preserves manual values; runtime and session display use the same setting',
+      ],
+    },
+  },
+  {
     version: '0.14.83', date: '2026-09-23',
     highlights: {
       zh: [

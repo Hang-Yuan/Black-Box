@@ -9,7 +9,8 @@ function normalizedModelId(modelId: string): string {
  * Return the largest context window officially available for a recognized
  * Claude model. Provider mappings often omit Claude Code's optional `[1m]`
  * marker even when that concrete model supports the extended window, so the
- * capability must come from the model id rather than a per-provider setting.
+ * capability defaults from the model id unless the user explicitly overrides
+ * the capacity for a relay.
  */
 export function getOfficialClaudeContextWindow(modelId: string): number | undefined {
   const model = normalizedModelId(modelId);
@@ -22,6 +23,10 @@ export function getOfficialClaudeContextWindow(modelId: string): number | undefi
   // Claude 5 frontier models use a 1M context window. Accept dated and minor
   // aliases such as claude-fable-5-1 without requiring provider-specific data.
   if (/^claude-(?:fable|opus|sonnet)-5(?:(?:-|\.)\d+)?(?:-|$)/u.test(model)) {
+    return CLAUDE_EXTENDED_CONTEXT_WINDOW;
+  }
+
+  if (/^claude-haiku-5(?:-|\.)5(?:-|$)/u.test(model)) {
     return CLAUDE_EXTENDED_CONTEXT_WINDOW;
   }
 
@@ -40,21 +45,21 @@ export function getOfficialClaudeContextWindow(modelId: string): number | undefi
   return undefined;
 }
 
-/** Resolve the active model's capacity, keeping manual values for unknown proxies. */
+/** Resolve the active model's capacity, honoring explicit relay overrides. */
 export function resolveModelContextWindow(
   modelId: string,
   configuredWindow?: number,
+  explicitOverride = false,
 ): number {
   const officialWindow = getOfficialClaudeContextWindow(modelId);
-  if (officialWindow !== undefined) return officialWindow;
-
-  if (
+  const validConfiguredWindow = (
     typeof configuredWindow === 'number'
     && Number.isInteger(configuredWindow)
     && configuredWindow >= 1_024
-  ) {
-    return configuredWindow;
-  }
+  ) ? configuredWindow : undefined;
+  if (explicitOverride && validConfiguredWindow !== undefined) return validConfiguredWindow;
+  if (officialWindow !== undefined) return officialWindow;
+  if (validConfiguredWindow !== undefined) return validConfiguredWindow;
 
   const normalized = normalizedModelId(modelId);
   if (normalized.includes('[1m]') || normalized.endsWith('-1m')) {

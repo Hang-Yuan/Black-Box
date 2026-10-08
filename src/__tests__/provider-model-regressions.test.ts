@@ -91,12 +91,13 @@ describe('provider editing regressions', () => {
   it('stores an optional context capacity beside each model mapping', () => {
     expect(providerForm).toContain('parseContextWindowInput');
     expect(providerForm).toContain('getOfficialClaudeContextWindow');
-    expect(providerForm).toContain('disabled={officialContextWindow !== undefined}');
+    expect(providerForm).not.toContain('disabled={officialContextWindow !== undefined}');
     expect(providerForm).toContain("t('provider.contextWindowAuto')");
     expect(providerForm).toContain('contextWindowTokens: parsed');
+    expect(providerForm).toContain('contextWindowOverride: parsed !== undefined ? true : undefined');
     expect(providerStore).toContain('contextWindowTokens ?? null');
     expect(apiConfig).toContain('contextWindowTokens: m.contextWindowTokens');
-    expect(chatPanel).toContain('configuredContextWindow');
+    expect(chatPanel).toContain('activeModelMapping?.contextWindowOverride === true');
     expect(chatPanel).toContain('resolveDisplayedContextWindow');
     expect(parseContextWindowInput('20k')).toBe(20_000);
     expect(parseContextWindowInput('1m')).toBe(1_000_000);

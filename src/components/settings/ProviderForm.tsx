@@ -89,7 +89,9 @@ export function ProviderForm({ provider, onClose, onDelete, autoTest, onTestStat
   const [contextInputs, setContextInputs] = useState<Record<string, string>>(() => Object.fromEntries(
     provider.modelMappings.map((mapping) => [
       mapping.tier,
-      mapping.contextWindowTokens ? String(mapping.contextWindowTokens) : '',
+      mapping.contextWindowTokens
+        && (mapping.contextWindowOverride || !getOfficialClaudeContextWindow(mapping.providerModel))
+        ? String(mapping.contextWindowTokens) : '',
     ]),
   ));
   const [extraEnv, setExtraEnv] = useState<Record<string, string>>(provider.extraEnv || {});
@@ -157,7 +159,12 @@ export function ProviderForm({ provider, onClose, onDelete, autoTest, onTestStat
     const current = mappings.find((m) => m.tier === tier);
     const updated = mappings.filter((m) => m.tier !== tier);
     if (value) {
-      updated.push({ ...current, tier, providerModel: value });
+      updated.push(current?.providerModel === value
+        ? { ...current, tier, providerModel: value }
+        : { tier, providerModel: value });
+    }
+    if (current?.providerModel !== value) {
+      setContextInputs((inputs) => ({ ...inputs, [tier]: '' }));
     }
     setMappings(updated);
     autoSave({ modelMappings: updated });
@@ -167,7 +174,10 @@ export function ProviderForm({ provider, onClose, onDelete, autoTest, onTestStat
     const raw = contextInputs[tier] ?? '';
     const parsed = raw.trim() ? parseContextWindowInput(raw) : undefined;
     if (raw.trim() && parsed === undefined) {
-      const previous = mappings.find((mapping) => mapping.tier === tier)?.contextWindowTokens;
+      const previousMapping = mappings.find((mapping) => mapping.tier === tier);
+      const previous = previousMapping?.contextWindowOverride
+        || !getOfficialClaudeContextWindow(previousMapping?.providerModel ?? '')
+        ? previousMapping?.contextWindowTokens : undefined;
       setContextInputs((current) => ({ ...current, [tier]: previous ? String(previous) : '' }));
       return;
     }
@@ -176,6 +186,7 @@ export function ProviderForm({ provider, onClose, onDelete, autoTest, onTestStat
         ? {
             ...mapping,
             contextWindowTokens: parsed,
+            contextWindowOverride: parsed !== undefined ? true : undefined,
           }
         : mapping
     ));
@@ -195,10 +206,14 @@ export function ProviderForm({ provider, onClose, onDelete, autoTest, onTestStat
   /** Update extra model: tier and providerModel are always the same value */
   const updateExtraModel = (oldTier: string, modelName: string) => {
     const updated = mappings.map((m) =>
-      m.tier === oldTier && !FIXED_TIERS.has(m.tier) ? { ...m, tier: modelName, providerModel: modelName } : m,
+      m.tier === oldTier && !FIXED_TIERS.has(m.tier)
+        ? (m.providerModel === modelName
+          ? { ...m, tier: modelName, providerModel: modelName }
+          : { tier: modelName, providerModel: modelName })
+        : m,
     );
     setContextInputs((current) => {
-      const next = { ...current, [modelName]: current[oldTier] ?? '' };
+      const next = { ...current, [modelName]: oldTier === modelName ? current[oldTier] ?? '' : '' };
       if (oldTier !== modelName) delete next[oldTier];
       return next;
     });
@@ -262,7 +277,11 @@ export function ProviderForm({ provider, onClose, onDelete, autoTest, onTestStat
       setMappings(updated);
       setContextInputs((current) => {
         const next = { ...current };
-        for (const tier of foundTiers) next[tier] = '';
+        for (const tier of foundTiers) {
+          const mapping = updated.find((item) => item.tier === tier);
+          next[tier] = mapping?.contextWindowOverride && mapping.contextWindowTokens
+            ? String(mapping.contextWindowTokens) : '';
+        }
         return next;
       });
       updateProvider(provider.id, { modelMappings: updated });
@@ -569,12 +588,11 @@ export function ProviderForm({ provider, onClose, onDelete, autoTest, onTestStat
                 onChange={(e) => updateMapping(tier, e.target.value)}
                 placeholder={t(placeholderKey)} />
               <input className={`w-32 shrink-0 ${INPUT_BASE_CLASS}`}
-                value={officialContextWindow ? String(officialContextWindow) : getContextWindow(tier)}
+                value={getContextWindow(tier)}
                 inputMode="decimal"
-                disabled={officialContextWindow !== undefined}
                 onChange={(e) => setContextInputs((current) => ({ ...current, [tier]: e.target.value }))}
                 onBlur={() => commitMappingContext(tier)}
-                placeholder={t('provider.contextWindowAuto')}
+                placeholder={officialContextWindow ? String(officialContextWindow) : t('provider.contextWindowAuto')}
                 title={officialContextWindow
                   ? t('provider.contextWindowOfficial')
                   : t('provider.contextWindowHint')} />
@@ -590,12 +608,11 @@ export function ProviderForm({ provider, onClose, onDelete, autoTest, onTestStat
                 onChange={(e) => updateExtraModel(m.tier, e.target.value)}
                 placeholder={t('provider.extraModelPlaceholder')} />
               <input className={`w-32 shrink-0 ${INPUT_BASE_CLASS}`}
-                value={officialContextWindow ? String(officialContextWindow) : getContextWindow(m.tier)}
+                value={getContextWindow(m.tier)}
                 inputMode="decimal"
-                disabled={officialContextWindow !== undefined}
                 onChange={(e) => setContextInputs((current) => ({ ...current, [m.tier]: e.target.value }))}
                 onBlur={() => commitMappingContext(m.tier)}
-                placeholder={t('provider.contextWindowAuto')}
+                placeholder={officialContextWindow ? String(officialContextWindow) : t('provider.contextWindowAuto')}
                 title={officialContextWindow
                   ? t('provider.contextWindowOfficial')
                   : t('provider.contextWindowHint')} />

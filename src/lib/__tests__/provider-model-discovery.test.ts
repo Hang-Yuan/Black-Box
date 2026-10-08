@@ -38,7 +38,7 @@ describe('provider model discovery', () => {
   it('updates discovered tiers while preserving user extras and absent families', () => {
     expect(mergeDiscoveredClaudeMappings([
       { tier: 'fable', providerModel: 'manual-fable', contextWindowTokens: 20_000 },
-      { tier: 'opus', providerModel: 'claude-opus-4-8', contextWindowTokens: 200_000 },
+      { tier: 'opus', providerModel: 'claude-opus-4-8', contextWindowTokens: 200_000, contextWindowOverride: true },
       { tier: 'sonnet', providerModel: 'manual-sonnet' },
       { tier: 'custom', providerModel: 'relay/custom' },
     ], {
@@ -50,6 +50,19 @@ describe('provider model discovery', () => {
       { tier: 'sonnet', providerModel: 'manual-sonnet' },
       { tier: 'custom', providerModel: 'relay/custom' },
       { tier: 'haiku', providerModel: 'claude-haiku-4-5-20251001' },
+    ]);
+  });
+
+  it('keeps a manual context override when rediscovery returns the same model', () => {
+    expect(mergeDiscoveredClaudeMappings([
+      { tier: 'haiku', providerModel: 'claude-haiku-5-5', contextWindowTokens: 800_000, contextWindowOverride: true },
+    ], { haiku: 'claude-haiku-5-5' })).toEqual([
+      { tier: 'haiku', providerModel: 'claude-haiku-5-5', contextWindowTokens: 800_000, contextWindowOverride: true },
+    ]);
+    expect(mergeDiscoveredClaudeMappings([
+      { tier: 'haiku', providerModel: 'claude-haiku-5-5', contextWindowTokens: 800_000, contextWindowOverride: true },
+    ], { haiku: 'claude-haiku-5-6' })).toEqual([
+      { tier: 'haiku', providerModel: 'claude-haiku-5-6' },
     ]);
   });
 });

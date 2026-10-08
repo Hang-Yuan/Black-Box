@@ -152,4 +152,47 @@ describe('Gemini native provider config', () => {
       error: '模型 fable 的 contextWindowTokens 应为 1024 到 10000000 之间的整数',
     });
   });
+
+  it('round-trips an explicit context override for an official Claude model', () => {
+    const provider: ApiProvider = {
+      id: 'relay',
+      name: 'Relay',
+      baseUrl: 'https://relay.example.com',
+      apiFormat: 'anthropic',
+      modelMappings: [
+        { tier: 'haiku', providerModel: 'claude-haiku-5-5', contextWindowTokens: 1_000_000, contextWindowOverride: true },
+      ],
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const exported = JSON.parse(exportProvider(provider));
+    expect(exported.provider.modelMappings[0]).toEqual({
+      tier: 'haiku',
+      model: 'claude-haiku-5-5',
+      contextWindowTokens: 1_000_000,
+      contextWindowOverride: true,
+    });
+    expect(parseAndValidate(JSON.stringify(exported))).toMatchObject({
+      ok: true,
+      provider: { modelMappings: [provider.modelMappings[0]] },
+    });
+  });
+
+  it('rejects an override without a capacity', () => {
+    const result = parseAndValidate(JSON.stringify({
+      version: 2,
+      provider: {
+        name: 'Relay',
+        baseUrl: 'https://relay.example.com',
+        apiFormat: 'anthropic',
+        modelMappings: [
+          { tier: 'haiku', model: 'claude-haiku-5-5', contextWindowOverride: true },
+        ],
+      },
+    }));
+    expect(result).toEqual({
+      ok: false,
+      error: '模型 haiku 的 contextWindowOverride 需要 contextWindowTokens',
+    });
+  });
 });

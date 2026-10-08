@@ -15,6 +15,8 @@ export interface ModelMapping {
   providerModel: string;
   /** Optional provider-declared context capacity used by Claude Code auto compact. */
   contextWindowTokens?: number;
+  /** Explicitly use the configured capacity even for a recognized Claude model. */
+  contextWindowOverride?: boolean;
 }
 
 export interface ApiProvider {
@@ -91,6 +93,7 @@ export function migrateLegacyFableMapping(mappings: readonly ModelMapping[]): Mo
       ...(legacyOpus.contextWindowTokens
         ? { contextWindowTokens: legacyOpus.contextWindowTokens }
         : {}),
+      ...(legacyOpus.contextWindowOverride ? { contextWindowOverride: true } : {}),
     },
     ...mappings,
   ];
@@ -293,10 +296,11 @@ function normalizeMappings(mappings: readonly ModelMapping[]): string {
     mappings
       .slice()
       .sort((left, right) => left.tier.localeCompare(right.tier))
-      .map(({ tier, providerModel, contextWindowTokens }) => [
+      .map(({ tier, providerModel, contextWindowTokens, contextWindowOverride }) => [
         tier,
         providerModel.trim(),
         contextWindowTokens ?? null,
+        contextWindowOverride ?? false,
       ]),
   );
 }

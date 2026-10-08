@@ -83,7 +83,10 @@ export function mergeDiscoveredClaudeMappings(
     const providerModel = discovered[tier];
     if (!providerModel) continue;
     const index = next.findIndex((mapping) => mapping.tier === tier);
-    const replacement: ModelMapping = { tier, providerModel };
+    const current = index >= 0 ? next[index] : undefined;
+    const replacement: ModelMapping = current?.providerModel === providerModel
+      ? { ...current, tier, providerModel }
+      : { tier, providerModel };
     if (index >= 0) next[index] = replacement;
     else next.push(replacement);
   }

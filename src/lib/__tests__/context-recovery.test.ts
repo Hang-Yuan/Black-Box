@@ -104,7 +104,9 @@ describe('context-drop recovery signature', () => {
     expect(resolveDisplayedContextWindow(200_000, 'claude-opus-5.5')).toBe(1_000_000);
     expect(resolveDisplayedContextWindow(undefined, 'claude-fable-5-1')).toBe(1_000_000);
     expect(resolveDisplayedContextWindow(undefined, 'claude-sonnet-4-6')).toBe(1_000_000);
+    expect(resolveDisplayedContextWindow(undefined, 'claude-haiku-5-5')).toBe(1_000_000);
     expect(resolveDisplayedContextWindow(1_000_000, 'claude-haiku-4-5-20251001')).toBe(200_000);
+    expect(resolveDisplayedContextWindow(200_000, 'claude-haiku-5-5', true)).toBe(200_000);
     expect(resolveDisplayedContextWindow(20_000, 'relay-small')).toBe(20_000);
     expect(resolveDisplayedContextWindow(undefined, 'relay-standard')).toBe(200_000);
   });
