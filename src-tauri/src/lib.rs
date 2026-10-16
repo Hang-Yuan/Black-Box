@@ -5,7 +5,9 @@ mod auxiliary_model_hook;
 mod cli_resumable_update;
 mod client_runtime;
 mod commands;
+mod computer_use;
 mod conversation_handoff;
+mod conversation_messages;
 mod conversation_projection;
 mod debug_runtime_guard;
 mod desktop_pet;
@@ -19,6 +21,7 @@ mod experimental_memory_recovery;
 mod experimental_petpack;
 mod experimental_rag;
 mod experimental_sqlite_attestation;
+mod host_tools;
 mod identity_bootstrap;
 mod mcp_manager;
 pub mod path_access;
@@ -2590,7 +2593,10 @@ mod provider_capability_tests {
             model_mapping_context_window(&p, "relay-large"),
             Some((1_000_000, false))
         );
-        assert_eq!(model_mapping_context_window(&p, "HAIKU"), Some((20_000, false)));
+        assert_eq!(
+            model_mapping_context_window(&p, "HAIKU"),
+            Some((20_000, false))
+        );
         assert_eq!(model_mapping_context_window(&p, "unknown"), None);
     }
 
@@ -3407,8 +3413,19 @@ pub(crate) fn build_mcp_scratch_config(
     stdin_id: &str,
     cwd: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
+    build_mcp_scratch_config_with_host(stdin_id, cwd, None)
+}
+
+fn build_mcp_scratch_config_with_host(
+    stdin_id: &str,
+    cwd: &std::path::Path,
+    host: Option<Value>,
+) -> Option<std::path::PathBuf> {
     let home = dirs::home_dir()?;
-    let servers = mcp_manager::effective_mcp_servers(cwd).unwrap_or_default();
+    let mut servers = mcp_manager::effective_mcp_servers(cwd).unwrap_or_default();
+    if let Some(host) = host {
+        servers.insert("blackbox_host".into(), host);
+    }
     if servers.is_empty() {
         return None;
     }
@@ -3421,7 +3438,25 @@ pub(crate) fn build_mcp_scratch_config(
         safe_stdin_for_path(stdin_id)
     ));
     let payload = serde_json::json!({ "mcpServers": servers });
-    std::fs::write(&path, serde_json::to_string_pretty(&payload).ok()?).ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .ok()?;
+    }
+    std::io::Write::write_all(
+        &mut file,
+        serde_json::to_string_pretty(&payload).ok()?.as_bytes(),
+    )
+    .ok()?;
     Some(path)
 }
 
@@ -3548,9 +3583,9 @@ fn model_mapping_context_window(provider: &ApiProvider, model_name: &str) -> Opt
                 || mapping.tier.eq_ignore_ascii_case(model_name)
         })
         .and_then(|mapping| {
-            mapping.context_window_tokens.map(|tokens| {
-                (tokens, mapping.context_window_override.unwrap_or(false))
-            })
+            mapping
+                .context_window_tokens
+                .map(|tokens| (tokens, mapping.context_window_override.unwrap_or(false)))
         })
 }
 
@@ -3934,7 +3969,15 @@ async fn start_claude_session(
     // inside the session. Solution: write the mcpServers block from
     // ~/.claude.json into a scratch file at ~/.blackbox/mcp-session-<id>.json
     // and pass it via --mcp-config. Cleaned up on process exit.
-    let mcp_scratch_path = build_mcp_scratch_config(&session_id, std::path::Path::new(&params.cwd));
+    let host_tools_guard = host_tools::start(&app, &cli_session_id).await?;
+    let mcp_scratch_path = build_mcp_scratch_config_with_host(
+        &session_id,
+        std::path::Path::new(&params.cwd),
+        Some(host_tools_guard.config.clone()),
+    );
+    if mcp_scratch_path.is_none() {
+        return Err("Cannot prepare session host tools".into());
+    }
     if let Some(ref scratch) = mcp_scratch_path {
         args.push("--mcp-config".to_string());
         args.push(scratch.to_string_lossy().to_string());
@@ -4557,6 +4600,7 @@ async fn start_claude_session(
         // Keep the per-session loopback gateway alive until stdout reaches
         // authoritative EOF and all child output has been drained.
         let _provider_gateway_guard = provider_gateway_guard;
+        let _host_tools_guard = host_tools_guard;
         let stream_event = format!("claude:stream:{}", sid_clone);
         // Use a large buffer (1MB) to efficiently read large NDJSON lines from Claude CLI.
         // Default 8KB buffer causes thousands of syscalls for large outputs (e.g. 24.8MB PDF),
@@ -13388,6 +13432,7 @@ pub fn run() {
         .manage(PathAccessManager::new())
         .manage(CliMaintenanceState::default())
         .manage(conversation_handoff::HandoffState::default())
+        .manage(computer_use::ComputerManager::default())
         .manage(app_update::AppUpdateState::default())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(PowerAssertionState::default())
@@ -13407,6 +13452,9 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            if let Err(error) = conversation_messages::recover_interrupted() {
+                eprintln!("[BLACKBOX] Message receipt recovery failed: {error}");
+            }
             // titleBarStyle: "Overlay" in tauri.conf.json handles macOS traffic lights
             // and native titlebar drag/double-click-to-maximize automatically.
 
@@ -13552,6 +13600,17 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            conversation_messages::list_conversation_messages,
+            conversation_messages::review_conversation_message,
+            conversation_messages::revoke_conversation_message_permission,
+            conversation_messages::claim_conversation_message,
+            conversation_messages::settle_conversation_message,
+            host_tools::send_conversation_message,
+            host_tools::is_conversation_process_active,
+            computer_use::get_computer_access,
+            computer_use::check_computer_connection,
+            computer_use::set_computer_access,
+            computer_use::stop_computer_use,
             start_claude_session,
             send_stdin,
             send_raw_stdin,

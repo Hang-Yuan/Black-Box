@@ -12,6 +12,7 @@ import { PermissionCard } from './PermissionCard';
 import { QuestionCard } from './QuestionCard';
 import { AiAvatar } from '../shared/AiAvatar';
 import { UserAvatar } from '../shared/UserAvatar';
+import { useSessionStore } from '../../stores/sessionStore';
 import {
   sanitizeAssistantTextForDisplay,
   sanitizeToolResultForDisplay,
@@ -159,6 +160,10 @@ function UserMsg({ message }: Props) {
   const [copied, setCopied] = useState(false);
   const attachments = message.attachments;
   const content = safeContent(message.content);
+  const peer = content.match(/^\[Black Box conversation message\]\nSource conversation: ([0-9a-f-]{36})\nMessage receipt: ([0-9a-f-]{36})\n[^\n]*\n\n([\s\S]*)$/i);
+  const peerTitle = useSessionStore((s) => peer
+    ? s.customPreviews[peer[1]] || s.sessions.find((session) => session.id === peer[1])?.preview || peer[1]
+    : '');
   const lines = content.split('\n');
   const isLong = lines.length > USER_MSG_COLLAPSE_LINES || content.length > 600;
   const displayContent = (!expanded && isLong)
@@ -171,6 +176,14 @@ function UserMsg({ message }: Props) {
       setTimeout(() => setCopied(false), 2000);
     });
   }, [content]);
+
+  if (peer) {
+    return <div className="rounded-lg border border-border-subtle bg-bg-secondary px-4 py-3 text-sm">
+      <button className="mb-2 text-xs text-accent hover:underline" title={peer[1]}
+        onClick={() => useSessionStore.getState().setSelectedSession(peer[1])}>↗ {peerTitle}</button>
+      <div className="whitespace-pre-wrap break-words text-text-primary">{peer[3]}</div>
+    </div>;
+  }
 
   return (
     <div className="flex justify-end gap-3 group/user relative">

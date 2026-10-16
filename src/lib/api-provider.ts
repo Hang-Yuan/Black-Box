@@ -388,10 +388,16 @@ export type SpawnConfigurationCapture =
  * await; re-reading the stores would mix a newly selected provider/model into
  * metadata for a process that was already started with the old configuration.
  */
-export function captureSpawnConfiguration(): SpawnConfigurationCapture {
+export function captureSpawnConfiguration(selection?: {
+  providerId: string | null;
+  selectedModel: ModelTier;
+  auxiliaryModel: ModelTier;
+  thinkingLevel: ThinkingLevel;
+  agentTeamsEnabled: boolean;
+}): SpawnConfigurationCapture {
   const providerState = useProviderStore.getState();
-  const settings = useSettingsStore.getState();
-  const providerId = providerState.activeProviderId ?? '';
+  const settings = selection ?? useSettingsStore.getState();
+  const providerId = (selection ? selection.providerId : providerState.activeProviderId) ?? '';
   const provider = providerState.providers.find((entry) => entry.id === providerId) ?? null;
   if (
     !providerId
@@ -446,7 +452,7 @@ export function captureSpawnConfiguration(): SpawnConfigurationCapture {
       providerUpdatedAt,
     ].join('|'),
     envFingerprint: JSON.stringify({
-      activeProviderId: providerState.activeProviderId,
+      activeProviderId: providerId,
       providerRevision,
       providerUpdatedAt,
     }),

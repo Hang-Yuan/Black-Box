@@ -6,6 +6,7 @@ export type HeaderPopoverId =
   | 'workflow'
   | 'loop'
   | 'goal'
+  | 'conversation-tools'
   | 'task-location';
 
 const HEADER_POPOVER_EVENT = 'blackbox:header-popover-open';

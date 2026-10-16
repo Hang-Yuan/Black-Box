@@ -42,6 +42,8 @@ pnpm tauri dev      # dev mode with hot reload
 
 ## Tech Stack
 
+Development feature: [Conversation messages and Computer Use](docs/conversation-messages-computer-use.md) (implementation, usage, verification and current limits).
+
 | Layer | Technology |
 |-------|-----------|
 | Desktop framework | Tauri 2 |

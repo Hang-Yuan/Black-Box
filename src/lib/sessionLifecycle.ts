@@ -262,6 +262,7 @@ export const __sessionLifecycleTesting = {
 
 /** Gracefully finish every persistent CLI child before the native app exits. */
 export async function gracefullyStopAllBackendProcesses(): Promise<void> {
+  await bridge.stopComputerUse();
   const activeIds = await bridge.listActiveProcesses();
   await Promise.all(activeIds.map(async (stdinId) => {
     await bridge.gracefulStopSession(stdinId);

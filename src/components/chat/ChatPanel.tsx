@@ -1,4 +1,5 @@
 import { ConversationHandoff } from './ConversationHandoff';
+import { ConversationTools } from './ConversationTools';
 import { classifySessionSilence, projectContextPressure, resolveDisplayedContextWindow } from '../../lib/context-recovery';
 import {
   captureConversationViewport,
@@ -1329,6 +1330,7 @@ export function ChatPanel() {
           onSelect={() => selectTaskMode('goal')}
         />
         <TaskLocationControl />
+        <ConversationTools />
         <ExportMenu sessionPath={currentSessionPath} />
         <button onClick={() => openSecondaryTab('files')}
           className={`p-1.5 rounded-md text-text-tertiary transition-smooth

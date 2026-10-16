@@ -25,6 +25,7 @@ const mockOnSessionExit = vi.fn();
 
 vi.mock('../lib/tauri-bridge', () => ({
   bridge: {
+    stopComputerUse: vi.fn(async () => undefined),
     startSession: (...args: any[]) => mockStartSession(...args),
     killSession: (...args: any[]) => mockKillSession(...args),
     gracefulStopSession: (...args: any[]) => mockGracefulStopSession(...args),

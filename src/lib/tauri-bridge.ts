@@ -22,6 +22,18 @@ async function applyDevLoadDelay(): Promise<void> {
 
 // --- Types ---
 
+export interface ConversationMessage {
+  id: string;
+  sourceId: string;
+  targetId: string;
+  text: string;
+  status: 'awaiting_approval' | 'queued' | 'dispatching' | 'delivered' | 'failed' | 'uncertain' | 'cancelled';
+  createdAt: number;
+  detail?: string | null;
+}
+
+export interface ComputerAccess { browser: boolean; desktop: boolean }
+
 export interface StartSessionParams {
   prompt: string;
   cwd: string;
@@ -770,6 +782,24 @@ export interface AutomationWorktreeFileDiff {
 // --- Bridge ---
 
 export const bridge = {
+  listConversationMessages: () => invoke<ConversationMessage[]>('list_conversation_messages'),
+  sendConversationMessage: (sourceId: string, targetId: string, message: string, clientKey: string) =>
+    invoke<ConversationMessage>('send_conversation_message', { sourceId, targetId, message, clientKey }),
+  reviewConversationMessage: (id: string, approve: boolean, alwaysAllow = false) =>
+    invoke<ConversationMessage>('review_conversation_message', { id, approve, alwaysAllow }),
+  revokeConversationMessagePermission: (sourceId: string, targetId: string) =>
+    invoke<void>('revoke_conversation_message_permission', { sourceId, targetId }),
+  claimConversationMessage: (id: string) => invoke<boolean>('claim_conversation_message', { id }),
+  settleConversationMessage: (id: string, status: 'queued' | 'delivered' | 'failed' | 'uncertain', detail?: string) =>
+    invoke<void>('settle_conversation_message', { id, status, detail: detail ?? null }),
+  getComputerAccess: (sessionId: string) => invoke<ComputerAccess>('get_computer_access', { sessionId }),
+  checkComputerConnection: (sessionId: string, provider: 'browser' | 'desktop') =>
+    invoke<number>('check_computer_connection', { sessionId, provider }),
+  setComputerAccess: (sessionId: string, browser: boolean, desktop: boolean) =>
+    invoke<ComputerAccess>('set_computer_access', { sessionId, browser, desktop }),
+  stopComputerUse: () => invoke<void>('stop_computer_use'),
+  isConversationProcessActive: (sessionId: string) =>
+    invoke<boolean>('is_conversation_process_active', { sessionId }),
   startSession: (params: StartSessionParams) => {
     recordDevBridgeCall('startSession', {
       stdinId: params.session_id || null,

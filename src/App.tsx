@@ -1,4 +1,5 @@
 import { restoreUpdateDrafts } from './stores/appUpdateStore';
+import { startConversationMessageDelivery } from './stores/conversationToolsStore';
 import { useEffect, useRef, useState } from 'react';
 import { AppShell } from './components/layout/AppShell';
 import { Sidebar } from './components/layout/Sidebar';
@@ -51,6 +52,7 @@ import {
 import './App.css';
 
 function App() {
+  useEffect(() => startConversationMessageDelivery(), []);
   useEffect(() => { restoreUpdateDrafts(); return startSessionHealthObserver(); }, []);
   const theme = useSettingsStore((s) => s.theme);
   const colorTheme = useSettingsStore((s) => s.colorTheme);
