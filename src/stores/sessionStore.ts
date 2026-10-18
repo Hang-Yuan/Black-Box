@@ -1,3 +1,4 @@
+import { useConversationReadStore } from './conversationReadStore';
 import { create } from 'zustand';
 import { bridge, SessionListItem, ContentSearchResult } from '../lib/tauri-bridge';
 import { useGroupStore } from './groupStore';
@@ -142,6 +143,7 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
     set({ isLoading: true });
     try {
       const diskSessions = await bridge.listSessions();
+      useConversationReadStore.getState().observeSessions(diskSessions);
       const existing = get().sessions;
       // Preserve draft sessions (path === '') that haven't been written to disk yet
       const drafts = existing.filter(
@@ -275,6 +277,7 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
 
   promoteDraft: (oldDraftId, newRealId) => {
     saveLastSessionId(newRealId);
+    useConversationReadStore.getState().replaceSessionId(oldDraftId, newRealId);
     // Keep the group ledger in sync: a draft promoted to its real CLI id must
     // stay in its task group (the ledger still referenced the old draft id).
     useGroupStore.getState().replaceSessionId(oldDraftId, newRealId);

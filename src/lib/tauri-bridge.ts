@@ -96,6 +96,8 @@ export interface SessionListItem {
   preview: string;
   /** CLI's own session UUID, used for --resume. Null for new sessions before CLI responds. */
   cliResumeId: string | null;
+  /** Latest public lead answer, independent of tool/file activity. */
+  latestReply?: { id: string; at: number } | null;
 }
 
 export interface SessionFileRevision {

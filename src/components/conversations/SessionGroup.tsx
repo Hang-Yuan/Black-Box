@@ -1,3 +1,4 @@
+import { UnreadIndicator } from './UnreadIndicator';
 import { useMemo, useState } from 'react';
 import {
   DndContext,
@@ -252,6 +253,7 @@ export function SessionGroup({
           truncate flex-1 text-left min-w-0">
           {label}
         </span>
+        {!isExpanded && <UnreadIndicator sessionIds={sessions.map((session) => session.id)} group />}
         {!readOnly && (
           <span className="text-[10px] text-text-tertiary flex-shrink-0">
             {sessions.length} {t('conv.sessions')}

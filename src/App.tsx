@@ -1,3 +1,4 @@
+import { startConversationUnreadTracking } from './lib/conversation-unread';
 import { restoreUpdateDrafts } from './stores/appUpdateStore';
 import { startConversationMessageDelivery } from './stores/conversationToolsStore';
 import { useEffect, useRef, useState } from 'react';
@@ -52,6 +53,7 @@ import {
 import './App.css';
 
 function App() {
+  useEffect(() => startConversationUnreadTracking(), []);
   useEffect(() => startConversationMessageDelivery(), []);
   useEffect(() => { restoreUpdateDrafts(); return startSessionHealthObserver(); }, []);
   const theme = useSettingsStore((s) => s.theme);

@@ -1,3 +1,4 @@
+import { UnreadIndicator } from './UnreadIndicator';
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { SessionListItem } from '../../lib/tauri-bridge';
 import { useT } from '../../lib/i18n';
@@ -196,8 +197,9 @@ export function SessionItem({
         <span className="text-[10px] text-text-tertiary flex-shrink-0">
           {formatSessionTime(session.modifiedAt, tStatic)}
         </span>
+        <UnreadIndicator sessionIds={[session.id]} />
         {isRunning && (
-          <span className="flex-shrink-0 w-1.5 h-1.5 rounded-full bg-success
+          <span role="img" aria-label={t('conv.runningState')} title={t('conv.runningState')} className="flex-shrink-0 w-1.5 h-1.5 rounded-full bg-success
             animate-pulse-soft" />
         )}
       </div>

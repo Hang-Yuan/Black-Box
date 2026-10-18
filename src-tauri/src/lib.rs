@@ -34,6 +34,7 @@ mod provider_protocol;
 #[allow(dead_code)]
 mod runtime_harness;
 mod session_metadata;
+mod session_unread;
 mod task_handoff;
 mod time_context_hook;
 mod workflow_manager;
@@ -6059,7 +6060,7 @@ async fn list_sessions() -> Result<Vec<Value>, String> {
                                         }
                                     });
 
-                                sessions.push(serde_json::json!({
+                                let mut item = serde_json::json!({
                                     "id": id,
                                     // A persisted Claude JSONL filename is the
                                     // authoritative --resume credential.
@@ -6069,7 +6070,11 @@ async fn list_sessions() -> Result<Vec<Value>, String> {
                                     "projectDir": project_dir,
                                     "modifiedAt": modified,
                                     "preview": preview,
-                                }));
+                                });
+                                if let Ok(reply) = session_unread::latest_reply(&path) {
+                                    item["latestReply"] = serde_json::to_value(reply).unwrap_or(Value::Null);
+                                }
+                                sessions.push(item);
                             }
                         }
                     }

@@ -19,6 +19,21 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.87', date: '2026-10-18',
+    highlights: {
+      zh: [
+        '会话新增蓝色未读答复标记，与运行绿点分别显示；折叠分组也会提示未读',
+        '看到正式答复后自动标记已读，后台窗口和查看旧消息时保留提醒，重启后继续保留',
+        '图片引导消息只展示原文与附件卡片，内部图片路径和裁切说明保持隐藏',
+      ],
+      en: [
+        'Blue unread-reply dots are separate from running indicators, with unread hints on collapsed groups',
+        'Replies become read when visible in the foreground; background windows, history reading, and app restarts preserve unread state',
+        'Image guidance displays the original text and attachment cards while internal image paths and crop instructions stay hidden',
+      ],
+    },
+  },
+  {
     version: '0.14.85', date: '2026-10-18',
     highlights: {
       zh: [

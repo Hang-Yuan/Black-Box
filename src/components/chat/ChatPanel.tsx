@@ -1,3 +1,5 @@
+import { useConversationReadReceipt } from '../../hooks/useConversationReadReceipt';
+import { isUnreadReplyCandidate } from '../../lib/conversation-unread';
 import { ConversationHandoff } from './ConversationHandoff';
 import { ConversationTools } from './ConversationTools';
 import { classifySessionSilence, projectContextPressure, resolveDisplayedContextWindow } from '../../lib/context-recovery';
@@ -1204,6 +1206,8 @@ export function ChatPanel() {
     return () => el.removeEventListener('wheel', onWheel);
   }, []);
 
+  useConversationReadReceipt(selectedSessionId, scrollRef, restoringScrollRef, messages, !sessionMeta.hydratingFromDisk);
+
   // Auto-scroll to bottom only when already near bottom and user isn't scrolling up
   useEffect(() => {
     if (!restoringScrollRef.current
@@ -1412,6 +1416,7 @@ export function ChatPanel() {
                 <div
                   key={msg.id}
                   className={spacing}
+                  data-conversation-reply-id={isUnreadReplyCandidate(msg) ? msg.id : undefined}
                   data-conversation-anchor-id={`message-${msg.id}`}
                   data-conversation-turn-key={conversationTurnKeys[idx]}
                 >

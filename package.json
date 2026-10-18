@@ -1,7 +1,7 @@
 {
   "name": "blackbox",
   "private": true,
-  "version": "0.14.86",
+  "version": "0.14.87",
   "packageManager": "pnpm@9.15.9",
   "type": "module",
   "scripts": {

@@ -1,3 +1,4 @@
+import { UnreadIndicator } from './UnreadIndicator';
 import { useState, useEffect, useRef } from 'react';
 import { SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
@@ -185,6 +186,7 @@ export function TaskGroup({
         )}
 
         {/* Active groups show their size; archive history stays visually quiet. */}
+        {!isExpanded && <UnreadIndicator sessionIds={sessions.map((session) => session.id)} group />}
         {!readOnly && (
           <span className="text-[11px] text-text-tertiary flex-shrink-0 tabular-nums">
             {sessions.length}
