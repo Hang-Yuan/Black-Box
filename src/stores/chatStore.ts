@@ -7,6 +7,7 @@ import { sanitizeAssistantTextForDisplay } from '../lib/presentation-sanitizer';
 import type { PermissionUpdate } from '../lib/permission-suggestions';
 import type { NativeGoalState } from '../lib/native-goal';
 import { preferMessageCwd } from '../lib/message-cwd';
+import { pendingMessageFiles, pendingMessagePresentation } from '../lib/user-message-content';
 import { mergeMessageSemantics, type MessagePresentation, type ResponseContext } from '../lib/message-semantics';
 
 // --- Types ---
@@ -34,6 +35,8 @@ export interface MessageAttachment {
   path: string;
   isImage: boolean;
   preview?: string;  // base64 data URL (thumbnail)
+  /** Model-only detail crops; never separate user attachment cards. */
+  detailPaths?: string[];
 }
 
 export type InteractionState = 'pending' | 'sending' | 'resolved' | 'failed' | 'expired';
@@ -104,6 +107,8 @@ export interface ChatMessage {
   subAgentDepth?: number;
   // CLI checkpoint UUID for file restoration (from --replay-user-messages)
   checkpointUuid?: string;
+  /** Durable JSONL identity; queued_command attachments are not checkpoints. */
+  transcriptUuid?: string;
   /** Optimistic user bubble waiting for Claude's durable JSONL UUID. */
   awaitingPersistence?: boolean;
   /** Guidance injected into the currently running Claude turn through
@@ -321,6 +326,8 @@ export interface ActivityStatus {
  */
 export interface PendingUserMessage {
   text: string;
+  displayText?: string;
+  attachments?: FileAttachment[];
   /** Commands are serialized through the same FIFO but are never merged into
    * a user turn. Each receives its own processing-card lifecycle. */
   kind?: 'user' | 'command' | 'steer';
@@ -400,6 +407,8 @@ interface ChatState {
       enqueueStdinId?: string;
       kind?: 'user' | 'command' | 'steer';
       commandMessageId?: string;
+      displayText?: string;
+      attachments?: FileAttachment[];
     },
   ) => void;
   /** Take startup-gated steers for this exact live stdin route. */
@@ -411,6 +420,7 @@ interface ChatState {
   flushPendingMessages: (tabId: string) => PendingUserMessage[];
   clearPendingMessages: (tabId: string) => void;
   restorePendingQueueToDraft: (tabId: string) => void;
+  restorePendingMessagesToDraft: (tabId: string, messages: PendingUserMessage[]) => void;
   rewindToTurn: (tabId: string, startMsgIdx: number) => void;
   setInteractionState: (tabId: string, msgId: string, state: InteractionState, error?: string) => void;
   getActiveInteraction: (tabId: string) => ChatMessage | undefined;
@@ -824,6 +834,8 @@ export const useChatStore = create<ChatState>()((set, get) => ({
     set((state) => {
       const item: PendingUserMessage = {
         text,
+        displayText: meta?.displayText,
+        attachments: meta?.attachments,
         kind: meta?.kind ?? 'user',
         commandMessageId: meta?.commandMessageId,
         enqueueConfigHash: meta?.enqueueConfigHash,
@@ -911,12 +923,17 @@ export const useChatStore = create<ChatState>()((set, get) => ({
       return result ?? state;
     }),
 
-  restorePendingQueueToDraft: (tabId) =>
+  restorePendingQueueToDraft: (tabId) => {
+    const pending = get().flushPendingMessages(tabId);
+    get().restorePendingMessagesToDraft(tabId, pending);
+  },
+
+  restorePendingMessagesToDraft: (tabId, messages) =>
     set((state) => {
       const tab = state.tabs.get(tabId);
-      if (!tab || tab.pendingUserMessages.length === 0) return {};
-      const restoredText = tab.pendingUserMessages
-        .map((item) => item.text)
+      if (!tab || messages.length === 0) return {};
+      const restoredText = messages
+        .map((item) => pendingMessagePresentation(item).content)
         .filter((item) => item.trim().length > 0)
         .join('\n\n');
       const nextDraft = [tab.inputDraft, restoredText]
@@ -925,7 +942,7 @@ export const useChatStore = create<ChatState>()((set, get) => ({
       const result = updateTab(state.tabs, tabId, (currentTab) => ({
         ...currentTab,
         inputDraft: nextDraft,
-        pendingUserMessages: [],
+        pendingAttachments: [...currentTab.pendingAttachments, ...messages.flatMap(pendingMessageFiles)],
       }));
       return result ?? state;
     }),

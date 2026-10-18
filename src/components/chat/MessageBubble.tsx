@@ -28,6 +28,7 @@ interface Props {
   message: ChatMessage;
   isFirstInGroup?: boolean;
   basePath?: string;
+  deliveryLabel?: string;
 }
 
 /** Guard against raw content-block objects ({text, type}) being rendered as
@@ -38,9 +39,9 @@ function safeContent(value: unknown): string {
   return JSON.stringify(value);
 }
 
-export const MessageBubble = memo(function MessageBubble({ message, isFirstInGroup = true, basePath }: Props) {
+export const MessageBubble = memo(function MessageBubble({ message, isFirstInGroup = true, basePath, deliveryLabel }: Props) {
   if (message.type === 'thinking') return null;
-  if (message.role === 'user') return <UserMsg message={message} />;
+  if (message.role === 'user') return <UserMsg message={message} deliveryLabel={deliveryLabel} />;
   if (isDiagnosticMessage(message)) return <DiagnosticMessage message={message} />;
   if (message.role === 'system' && message.commandType === 'processing') return <CommandProcessingCard message={message} />;
   if (message.role === 'system' && message.commandType) return <CommandFeedbackMsg message={message} />;
@@ -157,7 +158,7 @@ function renderUserContent(text: string): ReactNode {
   });
 }
 
-function UserMsg({ message }: Props) {
+function UserMsg({ message, deliveryLabel }: Props) {
   const t = useT();
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -252,10 +253,10 @@ function UserMsg({ message }: Props) {
             ))}
           </div>
         )}
-        {message.isSteer && (
+        {(deliveryLabel || message.isSteer) && (
           <div className="mt-1.5 text-[10px] text-text-inverse/70 flex items-center justify-end gap-1">
             <span aria-hidden="true">↳</span>
-            {message.steerState === 'sending' ? t('chat.steerSending') : t('chat.steerSent')}
+            {deliveryLabel ?? (message.steerState === 'sending' ? t('chat.steerSending') : t('chat.steerSent'))}
           </div>
         )}
       </div>

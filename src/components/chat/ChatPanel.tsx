@@ -29,7 +29,6 @@ import { hasUsableProviderCredential, useProviderStore } from '../../stores/prov
 import { spawnSession } from '../../lib/sessionLifecycle';
 import { MarkdownRenderer } from '../shared/MarkdownRenderer';
 import { SetupWizard } from '../setup/SetupWizard';
-import { UserAvatar } from '../shared/UserAvatar';
 import { useFindInPage } from '../../hooks/useFindInPage';
 import { FindBar } from './FindBar';
 import { formatElapsedCompact } from '../../lib/elapsed-time';
@@ -63,6 +62,7 @@ import {
   isFirstVisibleAssistantTextInTurn,
 } from '../../lib/conversation-presentation';
 import { hasLeadResponseAfterLatestUser } from '../../lib/live-transcript';
+import { pendingMessagePresentation } from '../../lib/user-message-content';
 
 /** Shared plan panel toggle — used by ChatPanel (panel) and InputBar (button) */
 export const usePlanPanelStore = create<{
@@ -1458,21 +1458,15 @@ export function ChatPanel() {
                 message bubble when the current turn completes and the
                 FIFO drain in useStreamProcessor sends it. */}
             {pendingUserMessages && pendingUserMessages.length > 0 && pendingUserMessages.map((pending, idx) => (
-              <div key={`pending_${idx}`} className="flex justify-end gap-3 mt-4">
-                <div className="flex flex-col items-end max-w-[75%] opacity-60">
-                  <div className="bg-bg-elevated border border-border-subtle text-text-primary
-                    rounded-xl rounded-br-md px-4 py-2.5 leading-relaxed whitespace-pre-wrap break-words">
-                    {pending.text}
-                  </div>
-                  <span className="text-[10px] text-text-tertiary mt-1 mr-1 flex items-center gap-1">
-                    <svg className="w-2.5 h-2.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
-                      <circle cx="8" cy="8" r="6" />
-                      <path d="M8 5v3l2 1.5" strokeLinecap="round" />
-                    </svg>
-                    {pending.kind === 'steer' ? t('chat.steerQueued') : t('chat.queued')}
-                  </span>
-                </div>
-                <UserAvatar size="w-[60px] h-[60px] text-lg" className="mt-0.5 flex-shrink-0" />
+              <div key={`pending_${idx}`} className="mt-4 opacity-60">
+                <MessageBubble
+                  message={{
+                    id: `pending_${idx}`, role: 'user', type: 'text',
+                    ...pendingMessagePresentation(pending),
+                    timestamp: pending.enqueueAt ?? 0,
+                  }}
+                  deliveryLabel={pending.kind === 'steer' ? t('chat.steerQueued') : t('chat.queued')}
+                />
               </div>
             ))}
             {/* Inline activity status indicator — like Claude Desktop App */}

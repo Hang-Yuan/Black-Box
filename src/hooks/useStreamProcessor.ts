@@ -1,4 +1,5 @@
 import { projectExecutionEvent } from '../lib/execution-state';
+import { pendingMessageFiles, pendingMessagePresentation } from '../lib/user-message-content';
 import { assistantMessageSemantics, findResultTextMessage, responseContextForEvent } from '../lib/message-semantics';
 import { useCallback, useRef, type MutableRefObject } from 'react';
 import { APP_NAME } from '../lib/edition';
@@ -620,19 +621,22 @@ export function drainPendingQueueAfterSettlement({
 
   store.shiftPendingMessage(tabId);
   const queuedText = stage[0].text;
+  const presentation = pendingMessagePresentation(stage[0]);
   const pendingTurnMessageId = generateMessageId();
   store.addMessage(tabId, {
     id: pendingTurnMessageId,
     role: 'user',
     type: 'text',
-    content: queuedText,
+    ...presentation,
+    awaitingPersistence: true,
     timestamp: Date.now(),
   });
   store.setSessionStatus(tabId, 'running');
   store.setSessionMeta(tabId, {
     pendingTurnMessageId,
-    pendingTurnInput: queuedText,
-    activeTurnInput: queuedText,
+    pendingTurnInput: presentation.content,
+    pendingTurnAttachments: pendingMessageFiles(stage[0]),
+    activeTurnInput: presentation.content,
     contextRecoveryAttempts: 0,
     awaitingVisibleAssistantResponse: true,
     emptyTerminalRecoveryAfterCompact: false,
@@ -643,16 +647,19 @@ export function drainPendingQueueAfterSettlement({
     outputTokens: 0,
   });
   store.setActivityStatus(tabId, { phase: 'thinking' });
-  onUserBatchSent?.(queuedText);
+  onUserBatchSent?.(presentation.content);
   bridge.sendStdin(stdinId, queuedText).catch((error) => {
     console.error('[BLACKBOX] Failed to send pending messages:', error);
-    const draft = store.getTab(tabId)?.inputDraft ?? '';
-    store.setInputDraft(tabId, draft ? `${draft}\n\n${queuedText}` : queuedText);
+    store.removeMessage(tabId, pendingTurnMessageId);
+    store.restorePendingMessagesToDraft(tabId, stage);
     cleanupStdinRoute(stdinId);
     store.setSessionMeta(tabId, {
       stdinId: undefined,
       stdinReady: false,
       pendingReadyMessage: undefined,
+      pendingTurnMessageId: undefined,
+      pendingTurnInput: undefined,
+      pendingTurnAttachments: undefined,
       activeTurnInput: undefined,
       contextRecoveryAttempts: undefined,
       awaitingVisibleAssistantResponse: undefined,
@@ -663,7 +670,7 @@ export function drainPendingQueueAfterSettlement({
   return true;
 }
 
-function markStdinReady(tabId: string, stdinId: string | undefined, model: string | undefined) {
+export function markStdinReady(tabId: string, stdinId: string | undefined, model: string | undefined) {
   const store = useChatStore.getState();
   const tab = store.getTab(tabId);
   const meta = tab?.sessionMeta ?? {};
@@ -706,10 +713,12 @@ function markStdinReady(tabId: string, stdinId: string | undefined, model: strin
               id: generateMessageId(),
               role: 'user',
               type: 'text',
-              content: steer.text,
+              ...pendingMessagePresentation(steer),
+              awaitingPersistence: true,
               isSteer: true,
               steerState: 'sent',
-              timestamp: steer.enqueueAt ?? Date.now(),
+              // Match the native receipt's send time, even after a long startup.
+              timestamp: Date.now(),
             });
             deliveredSteers += 1;
           }
@@ -718,11 +727,7 @@ function markStdinReady(tabId: string, stdinId: string | undefined, model: strin
           }
         } catch (err) {
           console.error('[BLACKBOX] Failed to flush ready-gated input:', err);
-          const unsent = queuedSteers.slice(deliveredSteers).map((item) => item.text).join('\n\n');
-          if (unsent) {
-            const draft = store.getTab(tabId)?.inputDraft.trim() || '';
-            store.setInputDraft(tabId, draft ? `${draft}\n\n${unsent}` : unsent);
-          }
+          store.restorePendingMessagesToDraft(tabId, queuedSteers.slice(deliveredSteers));
           cleanupStdinRoute(stdinId);
           store.setSessionMeta(tabId, {
             stdinId: undefined,

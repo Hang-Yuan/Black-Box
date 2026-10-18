@@ -113,7 +113,9 @@ describe('chat avatar proportion', () => {
     expect(bubble).toContain('<UserAvatar size="w-[60px] h-[60px] text-lg"');
     expect(bubble).toContain('<AiAvatar size="w-[60px] h-[60px]"');
     expect(bubble).toContain('<div className="w-[60px] flex-shrink-0" />');
-    expect(chat).toContain('<UserAvatar size="w-[60px] h-[60px] text-lg"');
+    // Queued messages share MessageBubble's avatar and attachment layout.
+    expect(chat).toContain('...pendingMessagePresentation(pending)');
+    expect(chat).toContain("deliveryLabel={pending.kind === 'steer'");
     expect(processUpdates).toContain('ml-[72px] mr-[72px]');
   });
 });

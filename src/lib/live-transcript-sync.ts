@@ -53,8 +53,9 @@ export async function reconcileDurableSessionTranscript(
       changed = true;
     } else if (
       !sameTranscriptMessage(current, message)
+      || (!current.attachments?.length && Boolean(message.attachments?.length))
       || (message.role === 'user' && current.id !== message.id
-        && (current.checkpointUuid !== message.id || current.awaitingPersistence !== false))
+        && (current.transcriptUuid !== message.id || current.awaitingPersistence !== false))
     ) {
       // Durable transcript fields win, while live-only telemetry survives.
       // cwd is special: broad session-root snapshots must never overwrite a
@@ -75,9 +76,9 @@ export async function reconcileDurableSessionTranscript(
         cwd: preferMessageCwd(current.cwd, message.cwd),
         timestamp: message.timestamp || current.timestamp,
         subAgentDepth: message.subAgentDepth ?? current.subAgentDepth,
-        checkpointUuid: message.role === 'user' && current.id !== message.id
-          ? message.id
-          : message.checkpointUuid ?? current.checkpointUuid,
+        checkpointUuid: message.checkpointUuid ?? (message.isSteer ? undefined : current.checkpointUuid),
+        transcriptUuid: message.role === 'user' ? message.id : current.transcriptUuid,
+        attachments: current.attachments?.length ? current.attachments : message.attachments,
         isSteer: message.isSteer,
         steerState: message.isSteer ? 'sent' : undefined,
         awaitingPersistence: false,

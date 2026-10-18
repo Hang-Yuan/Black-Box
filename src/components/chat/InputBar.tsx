@@ -1114,6 +1114,8 @@ export function InputBar() {
       setInputSync('');
       clearFiles();
       useChatStore.getState().addPendingMessage(tabId, text, {
+        displayText: submittedUserText,
+        attachments: [...files],
         enqueueConfigHash: spawnConfigHash(),
         enqueueStdinId: existingStdinId,
         kind: busyDeliveryMode === 'steer'

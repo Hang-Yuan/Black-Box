@@ -42,7 +42,8 @@ export function findTranscriptMessageMatch(
   const checkpointMatch = currentMessages.find((message) => (
     !claimedMessageIds.has(message.id)
     && (
-      message.checkpointUuid === durableMessage.id
+      message.transcriptUuid === durableMessage.id
+      || message.checkpointUuid === durableMessage.id
       || (durableMessage.checkpointUuid && message.checkpointUuid === durableMessage.checkpointUuid)
     )
   ));

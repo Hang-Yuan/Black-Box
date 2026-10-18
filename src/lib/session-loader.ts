@@ -15,6 +15,7 @@ import {
   sanitizeToolResultForDisplay,
 } from './presentation-sanitizer';
 import { unwrapInterruptedContinuationPrompt } from './interrupted-continuation';
+import { parseUserMessageContent } from './user-message-content';
 import { deriveNativeGoalState, type NativeGoalState } from './native-goal';
 import { preferMessageCwd } from './message-cwd';
 import { assistantMessageSemantics, mergeMessageSemantics, responseContextForEvent, type ResponseContext } from './message-semantics';
@@ -221,9 +222,9 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
       && msg.attachment?.commandMode === 'prompt'
       && typeof msg.attachment?.prompt === 'string'
     ) {
-      const content = msg.attachment.prompt.trim();
+      const { content, attachments } = parseUserMessageContent(msg.attachment.prompt.trim());
       if (
-        content
+        (content || attachments?.length)
         && !isInternalRecoveryPrompt(content)
         && !isSystemText(content)
         && !isCliPlaceholder(content)
@@ -233,6 +234,7 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
           role: 'user',
           type: 'text',
           content,
+          attachments,
           timestamp: normalizeSessionTimestamp(msg.attachment.timestamp ?? msg.timestamp),
           cwd: typeof msg.cwd === 'string' && msg.cwd.trim() ? msg.cwd : undefined,
           isSteer: true,
@@ -337,33 +339,8 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
           && !isCliPlaceholder(text)
         ) userTexts.push(text);
       }
-      let content = userTexts.join('');
-      // Extract file attachments from text
-      const attachments: Array<{ name: string; path: string; isImage: boolean }> = [];
-      const attachRegex = /\n?\n?\[(?:附加的文件|Attached files)\]\n([\s\S]+)$/;
-      const attachMatch = content.match(attachRegex);
-      if (attachMatch) {
-        content = content.slice(0, attachMatch.index!).trimEnd();
-        // The image pipeline inserts a prose instruction between the copied
-        // source image and its detail crops. Only filesystem-shaped lines are
-        // attachments; rendering the instruction as a file card creates the
-        // misleading "coordinates in filenames" attachment.
-        const paths = attachMatch[1]
-          .split(/\r?\n/)
-          .map(p => p.trim())
-          .filter(p => (
-            p.startsWith('/')
-            || /^[A-Za-z]:[\\/]/.test(p)
-            || p.startsWith('\\\\')
-          ));
-        for (const p of paths) {
-          const name = p.split(/[\\/]/).pop() || p;
-          const ext = name.split('.').pop()?.toLowerCase() || '';
-          const isImage = ['png','jpg','jpeg','gif','webp','bmp','svg'].includes(ext);
-          attachments.push({ name, path: p, isImage });
-        }
-      }
-      if (content.trim()) {
+      const { content, attachments } = parseUserMessageContent(userTexts.join(''));
+      if (content.trim() || attachments?.length) {
         messages.push({
           id: msg.uuid || generateMessageId(),
           role: 'user',
@@ -375,7 +352,7 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
           // Preserve it across reload so restore_all / restore_code remain
           // available for durable history, not only for the live stream.
           checkpointUuid: msg.uuid || undefined,
-          attachments: attachments.length > 0 ? attachments : undefined,
+          attachments,
         });
       }
     } else if (msg.type === 'assistant') {

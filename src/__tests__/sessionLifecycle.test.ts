@@ -66,6 +66,7 @@ const mockAddMessage = vi.fn();
 const mockUpdateMessage = vi.fn();
 const mockSetInputDraft = vi.fn();
 const mockClearPendingMessages = vi.fn();
+const mockRestorePendingQueueToDraft = vi.fn();
 const mockSetActivityStatus = vi.fn();
 const mockRemoveMessage = vi.fn();
 const mockSetPendingAttachments = vi.fn();
@@ -81,6 +82,7 @@ vi.mock('../stores/chatStore', () => ({
       updateMessage: mockUpdateMessage,
       setInputDraft: mockSetInputDraft,
       clearPendingMessages: mockClearPendingMessages,
+      restorePendingQueueToDraft: mockRestorePendingQueueToDraft,
       setActivityStatus: mockSetActivityStatus,
       removeMessage: mockRemoveMessage,
       setPendingAttachments: mockSetPendingAttachments,
@@ -696,9 +698,9 @@ describe('handleProcessExitFinalize', () => {
     );
     expect(mockSetInputDraft).toHaveBeenCalledWith(
       'tab-1',
-      'message A\n\nexisting draft\n\nqueued follow-up',
+      'message A\n\nexisting draft',
     );
-    expect(mockClearPendingMessages).toHaveBeenCalledWith('tab-1');
+    expect(mockRestorePendingQueueToDraft).toHaveBeenCalledWith('tab-1');
     expect(mockSetSessionMeta).toHaveBeenCalledWith(
       'tab-1',
       expect.objectContaining({ interruptedAssistantText: 'partial assistant reply' }),

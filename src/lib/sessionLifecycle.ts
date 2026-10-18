@@ -801,21 +801,20 @@ export function handleProcessExitFinalize(stdinId: string, isTimeout = false): v
     const combinedDraftParts = [
       tab.sessionMeta.preflightPrompt || (isExplicitStop ? pendingTurnInput : ''),
       tab.inputDraft ?? '',
-      pending.length > 0 ? pending.map((p) => p.text).join('\n\n') : '',
     ].filter((part) => typeof part === 'string' && part.trim().length > 0);
     if (combinedDraftParts.length > 0) {
       store.setInputDraft(tabId, combinedDraftParts.join('\n\n'));
     }
-    if (isExplicitStop && pendingTurnInput) {
+    if (isExplicitStop && (pendingTurnInput || pendingTurnAttachments.length > 0)) {
       if (tab.sessionMeta.pendingTurnMessageId) {
         store.removeMessage(tabId, tab.sessionMeta.pendingTurnMessageId);
       }
       if (pendingTurnAttachments.length > 0) {
-        store.setPendingAttachments(tabId, pendingTurnAttachments);
+        store.setPendingAttachments(tabId, [...(tab.pendingAttachments ?? []), ...pendingTurnAttachments]);
       }
     }
     if (pending.length > 0) {
-      store.clearPendingMessages(tabId);
+      store.restorePendingQueueToDraft(tabId);
     }
 
     // 5. Clear stuck pendingCommandMsgId

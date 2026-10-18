@@ -133,7 +133,7 @@ describe('session-loader tool result recovery', () => {
     });
   });
 
-  it('keeps image detail crops as attachments without rendering the crop instruction as a file', () => {
+  it('keeps generated image details as model-only metadata on the original attachment', () => {
     const loaded = parseSessionMessages([{
       type: 'user',
       uuid: 'image-prompt',
@@ -161,8 +161,10 @@ describe('session-loader tool result recovery', () => {
     });
     expect(loaded.messages[0].attachments?.map((attachment) => attachment.name)).toEqual([
       'image_17898958180320.png',
-      'image-detail-1-x0-y0_17898958180671.png',
-      'image-detail-2-x960-y0_17898958180792.png',
+    ]);
+    expect(loaded.messages[0].attachments?.[0].detailPaths).toEqual([
+      '/workspace/.blackbox/tmp/image-detail-1-x0-y0_17898958180671.png',
+      '/workspace/.blackbox/tmp/image-detail-2-x960-y0_17898958180792.png',
     ]);
   });
 
