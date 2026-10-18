@@ -8,6 +8,20 @@ fn main() {
     }
 
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments
+        .first()
+        .is_some_and(|value| value == "--compaction-hook")
+    {
+        if arguments.len() != 1 {
+            eprintln!("--compaction-hook does not accept arguments");
+            std::process::exit(1);
+        }
+        if let Err(error) = blackbox_lib::run_compaction_hook() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(debug_assertions)]
     if arguments.len() == 1 && arguments[0] == "--debug-isolation-probe" {
         println!("Black Box Debug isolation contract accepted");

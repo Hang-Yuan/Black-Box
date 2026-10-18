@@ -3410,6 +3410,7 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
     let mut agent_kinds = HashMap::<String, String>::new();
     let mut final_output = None;
     let mut final_error = None;
+    let mut last_api_error = None;
     let mut session_id = None;
     let mut last_main_assistant_event = None;
     let mut last_agent_completion_event = None;
@@ -3458,6 +3459,29 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
                         })
                     })
                     .unwrap_or(false);
+                if parent_tool_use_id.is_none() {
+                    let is_api_error = event
+                        .get("isApiErrorMessage")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || event.get("error").and_then(Value::as_str).is_some();
+                    if is_api_error {
+                        last_api_error = blocks
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter(|block| {
+                                        block.get("type").and_then(Value::as_str) == Some("text")
+                                    })
+                                    .filter_map(|block| block.get("text").and_then(Value::as_str))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .filter(|text| !text.trim().is_empty());
+                    } else if has_visible_text {
+                        last_api_error = None;
+                    }
+                }
                 if parent_tool_use_id.is_none() && has_visible_text {
                     last_main_assistant_event = Some(event_position);
                 }
@@ -3717,13 +3741,29 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
                 {
-                    final_error = Some(if result.is_empty() {
-                        "Claude reported an error".to_string()
-                    } else {
+                    let errors = event
+                        .get("errors")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .filter(|text| !text.trim().is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .filter(|text| !text.is_empty());
+                    final_error = Some(if !result.is_empty() {
                         result
+                    } else {
+                        errors
+                            .or_else(|| last_api_error.clone())
+                            .unwrap_or_else(|| "Claude reported an error".to_string())
                     });
                 } else {
                     final_output = Some(result);
+                    final_error = None;
+                    last_api_error = None;
                 }
             }
             _ => {}
@@ -3747,7 +3787,8 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
             last_agent_completion_event,
         }),
         None => Err(AutomationExecutionError {
-            message: "Claude stream ended without a result event".to_string(),
+            message: last_api_error
+                .unwrap_or_else(|| "Claude stream ended without a result event".to_string()),
             trace,
             output: String::new(),
             recoverable_stall: false,
@@ -3818,6 +3859,12 @@ async fn invoke_claude(
     let (mut provider_env, mut provider_remove, provider_args, _caps) =
         crate::resolve_provider_env(Some(provider_id.as_str()))?;
     crate::apply_provider_model_aliases(Some(provider_id.as_str()), &mut provider_env)?;
+    crate::apply_provider_context_policy(
+        Some(provider_id.as_str()),
+        Some(&model),
+        &mut provider_env,
+        &mut provider_remove,
+    )?;
     let _provider_gateway_guard =
         crate::route_provider_through_gateway(Some(provider_id.as_str()), &mut provider_env)
             .await?;
@@ -4059,16 +4106,7 @@ async fn invoke_claude(
         }
     };
     if !status.success() {
-        let (output, trace) = match parsed {
-            Ok(execution) => (execution.output, execution.trace),
-            Err(error) => (error.output, error.trace),
-        };
-        return Err(AutomationExecutionError {
-            message: format!("Claude exited with {:?}: {}", status.code(), stderr.trim()),
-            trace,
-            output,
-            recoverable_stall: false,
-        });
+        return Err(automation_exit_error(status.code(), parsed, &stderr));
     }
     let execution = parsed?;
     if execution.session_id.as_deref() != Some(session_target.session_id.as_str()) {
@@ -4084,6 +4122,44 @@ async fn invoke_claude(
         });
     }
     Ok(execution)
+}
+
+fn automation_exit_error(
+    code: Option<i32>,
+    parsed: Result<AutomationExecution, AutomationExecutionError>,
+    stderr: &str,
+) -> AutomationExecutionError {
+    // stderr contains startup diagnostics (including unrecognized-model
+    // warnings). A structured terminal/API failure has priority over them.
+    let (output, trace, fallback) = match parsed {
+        Err(error)
+            if !matches!(
+                error.message.as_str(),
+                "Claude stream ended without a result event" | "Claude reported an error"
+            ) =>
+        {
+            return error
+        }
+        Err(error) => (error.output, error.trace, error.message),
+        Ok(execution) => (
+            execution.output,
+            execution.trace,
+            "No error detail was returned".to_string(),
+        ),
+    };
+    AutomationExecutionError {
+        message: format!(
+            "Claude exited with {code:?}: {}",
+            if stderr.trim().is_empty() {
+                fallback.as_str()
+            } else {
+                stderr.trim()
+            }
+        ),
+        trace,
+        output,
+        recoverable_stall: false,
+    }
 }
 
 fn parse_result_directive(output: &str, marker: &str, fallback: &str) -> Option<(String, String)> {
@@ -8029,6 +8105,54 @@ mod tests {
         assert_eq!(error.message, "failed safely");
         assert_eq!(error.trace.len(), 1);
         assert_eq!(error.trace[0].tool_name.as_deref(), Some("Bash"));
+    }
+
+    #[test]
+    fn compaction_failure_survives_nonzero_exit_and_model_warning() {
+        let detail = "Prompt is too long · automatic compaction failed: response exceeded the 32000 output token maximum";
+        let stdout = [
+            serde_json::json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"read1","name":"Read","input":{"file_path":"/fixture"}}]}}),
+            serde_json::json!({"type":"assistant","isApiErrorMessage":true,"error":"invalid_request","message":{"content":[{"type":"text","text":detail}]}}),
+            serde_json::json!({"type":"result","is_error":true,"subtype":"error_during_execution"}),
+        ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let error = automation_exit_error(
+            Some(1),
+            parse_stream_execution(&stdout),
+            "[claude-code:unrecognized_model] sonnet",
+        );
+        assert_eq!(error.message, detail);
+        assert_eq!(error.trace.len(), 1);
+    }
+
+    #[test]
+    fn terminal_errors_array_and_truncated_stream_keep_specific_errors() {
+        let result = r#"{"type":"result","is_error":true,"errors":["502 gateway request failed"]}"#;
+        assert_eq!(
+            automation_exit_error(Some(1), parse_stream_execution(result), "model warning").message,
+            "502 gateway request failed"
+        );
+        let truncated = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"Prompt is too long"}]}}"#;
+        assert_eq!(
+            parse_stream_execution(truncated).unwrap_err().message,
+            "Prompt is too long"
+        );
+        assert!(
+            automation_exit_error(Some(2), parse_stream_execution(""), "launcher failed")
+                .message
+                .contains("launcher failed")
+        );
+    }
+
+    #[test]
+    fn recovered_or_child_api_errors_do_not_fail_successful_parent() {
+        let stdout = concat!(
+            r#"{"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"temporary error"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","parent_tool_use_id":"child","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"child error"}]}}"#,
+            "\n",
+            r#"{"type":"result","is_error":false,"result":"Recovered"}"#,
+        );
+        assert_eq!(parse_stream_execution(stdout).unwrap().output, "Recovered");
     }
 
     #[test]

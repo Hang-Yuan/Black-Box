@@ -5,6 +5,7 @@ mod auxiliary_model_hook;
 mod cli_resumable_update;
 mod client_runtime;
 mod commands;
+mod compaction_hook;
 mod computer_use;
 mod conversation_handoff;
 mod conversation_messages;
@@ -3494,6 +3495,10 @@ pub fn run_time_context_hook() -> Result<(), String> {
     time_context_hook::run()
 }
 
+pub fn run_compaction_hook() -> Result<(), String> {
+    compaction_hook::run()
+}
+
 pub fn run_identity_bootstrap_hook() -> Result<(), String> {
     identity_bootstrap::run()
 }
@@ -3655,6 +3660,53 @@ fn effective_model_context_window(
     }
 }
 
+/// One launch policy for interactive sessions and scheduled executions.
+/// Capacity affects the native compactor; it never injects /compact turns.
+pub(crate) fn apply_provider_context_policy(
+    provider_id: Option<&str>,
+    model: Option<&str>,
+    env: &mut HashMap<String, String>,
+    remove: &mut Vec<String>,
+) -> Result<(), String> {
+    let configured = resolve_provider_model_context_window(provider_id, model)?;
+    apply_model_context_policy(model, configured, env, remove);
+    Ok(())
+}
+
+fn apply_model_context_policy(
+    model: Option<&str>,
+    configured: Option<(u64, bool)>,
+    env: &mut HashMap<String, String>,
+    remove: &mut Vec<String>,
+) {
+    let window = model.and_then(|model| effective_model_context_window(model, configured));
+    env.insert(
+        compaction_hook::BUDGET_ENV.to_string(),
+        compaction_hook::summary_budget(window).to_string(),
+    );
+    if let (Some(model), Some(window)) = (model, window) {
+        for key in [
+            "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+            "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+        ] {
+            env.remove(key);
+            // Also remove inherited values, e.g. the low percentage for a
+            // previously selected 20K model, before applying this model.
+            if !remove.iter().any(|entry| entry == key) {
+                remove.push(key.to_string());
+            }
+        }
+        env.extend(configured_context_window_env(model, window));
+    } else if model.is_some_and(|model| model.to_ascii_lowercase().contains("mimo")) {
+        // Preserve the existing legacy 1M alias behavior.
+        env.insert(
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW".to_string(),
+            "1000000".to_string(),
+        );
+    }
+}
+
 fn configured_context_window_env(model_name: &str, context_window: u64) -> Vec<(String, String)> {
     const MIN_AUTO_COMPACT_WINDOW: u64 = 100_000;
     const MAX_AUTO_COMPACT_WINDOW: u64 = 1_000_000;
@@ -3759,6 +3811,19 @@ fn build_auxiliary_model_hook_settings(
 ) -> Result<serde_json::Value, String> {
     append_runtime_hook(
         &mut hooks,
+        "PreCompact",
+        serde_json::json!({
+            "matcher": "auto",
+            "hooks": [{
+                "type": "command",
+                "command": current_exe.to_string_lossy(),
+                "args": ["--compaction-hook"],
+                "timeout": 5
+            }]
+        }),
+    )?;
+    append_runtime_hook(
+        &mut hooks,
         "PreToolUse",
         serde_json::json!({
             "matcher": "Agent",
@@ -3804,6 +3869,79 @@ fn build_auxiliary_model_hook_settings(
 #[cfg(test)]
 mod native_hook_merge_tests {
     use super::*;
+
+    #[test]
+    fn automatic_compaction_preserves_existing_hooks_and_manual_configuration() {
+        let mut hooks = serde_json::Map::new();
+        hooks.insert(
+            "PreCompact".to_string(),
+            serde_json::json!([{
+                "matcher":"manual", "hooks":[{"type":"command","command":"user-backup"}]
+            }]),
+        );
+        for isolated in [false, true] {
+            let settings = build_auxiliary_model_hook_settings(
+                "sonnet",
+                std::path::Path::new("/app/blackbox"),
+                hooks.clone(),
+                isolated,
+            )
+            .unwrap();
+            let compact = settings["hooks"]["PreCompact"].as_array().unwrap();
+            assert_eq!(compact.len(), 2);
+            assert_eq!(compact[0]["hooks"][0]["command"], "user-backup");
+            assert_eq!(compact[1]["matcher"], "auto");
+            assert_eq!(
+                compact[1]["hooks"][0]["args"],
+                serde_json::json!(["--compaction-hook"])
+            );
+        }
+    }
+
+    #[test]
+    fn context_policy_switches_from_small_to_large_without_stale_percentage() {
+        let mut env = HashMap::new();
+        let mut remove = Vec::new();
+        apply_model_context_policy(
+            Some("claude-sonnet-5-5"),
+            Some((20_000, true)),
+            &mut env,
+            &mut remove,
+        );
+        assert_eq!(env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "16");
+        assert_eq!(env[compaction_hook::BUDGET_ENV], "1000");
+        apply_model_context_policy(Some("claude-sonnet-5-5"), None, &mut env, &mut remove);
+        assert_eq!(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "1000000");
+        assert!(!env.contains_key("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"));
+        assert!(remove
+            .iter()
+            .any(|key| key == "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"));
+        assert_eq!(env[compaction_hook::BUDGET_ENV], "6000");
+        assert_eq!(remove.len(), 3);
+    }
+
+    #[test]
+    fn context_policy_honors_relay_capacity_and_unknown_alias_configuration() {
+        let mut env = HashMap::from([(
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS".to_string(),
+            "16000".to_string(),
+        )]);
+        let mut remove = Vec::new();
+        apply_model_context_policy(
+            Some("claude-sonnet-5-5"),
+            Some((200_000, true)),
+            &mut env,
+            &mut remove,
+        );
+        assert_eq!(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "200000");
+        assert_eq!(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "16000");
+        let mut unknown = HashMap::from([(
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW".to_string(),
+            "300000".to_string(),
+        )]);
+        apply_model_context_policy(Some("custom-relay"), None, &mut unknown, &mut Vec::new());
+        assert_eq!(unknown["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "300000");
+    }
 
     #[test]
     fn system_hooks_are_preserved_without_private_hook_replacements() {
@@ -4163,48 +4301,12 @@ async fn start_claude_session(
         "1".to_string(),
     );
 
-    // Claude Code owns automatic compaction. Black Box supplies the largest
-    // official capacity for recognized Claude releases unless the user set an
-    // explicit relay override. Unknown proxy aliases keep their configured
-    // capacity even when the mapping predates the override marker.
-    let configured_context_window = resolve_provider_model_context_window(
+    apply_provider_context_policy(
         params.provider_id.as_deref(),
         params.model.as_deref(),
+        &mut resolved_env,
+        &mut inherited_keys_to_remove,
     )?;
-    if let Some(selected_model) = params.model.as_deref() {
-        let effective_context_window =
-            effective_model_context_window(selected_model, configured_context_window);
-        if let Some(context_window) = effective_context_window {
-            for key in [
-                "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
-                "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
-                "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
-            ] {
-                resolved_env.remove(key);
-            }
-            for (key, value) in configured_context_window_env(selected_model, context_window) {
-                resolved_env.insert(key, value);
-            }
-            eprintln!(
-                "[BLACKBOX] Set model context window to {} tokens for {}",
-                context_window, selected_model
-            );
-        } else {
-            let model = selected_model.to_lowercase();
-            let is_1m_alias =
-                model.contains("mimo") || model.contains("[1m]") || model.ends_with("-1m");
-            if is_1m_alias {
-                resolved_env.insert(
-                    "CLAUDE_CODE_AUTO_COMPACT_WINDOW".to_string(),
-                    "1000000".to_string(),
-                );
-                eprintln!(
-                    "[BLACKBOX] Set CLAUDE_CODE_AUTO_COMPACT_WINDOW=1000000 for model {}",
-                    selected_model
-                );
-            }
-        }
-    }
 
     // On Windows, disable MSYS2/Git Bash automatic path conversion.
     // Without this, MSYS2 converts Windows paths (e.g. F:\秀\input\file.xlsx)

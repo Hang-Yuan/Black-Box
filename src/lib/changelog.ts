@@ -19,6 +19,21 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.88', date: '2026-10-19',
+    highlights: {
+      zh: [
+        '排程与聊天统一使用模型上下文容量配置，切换容量时清理旧压缩阈值',
+        '自动压缩增加精简摘要预算指令，保留任务约束、未完成步骤与完成凭据',
+        '排程失败优先显示具体错误，模型识别警告不再盖住压缩失败或网关错误',
+      ],
+      en: [
+        'Scheduled runs and chats share model context capacity settings and clear stale compaction thresholds',
+        'Automatic compaction receives concise summary budget instructions preserving constraints, pending steps, and completion receipts',
+        'Scheduled failures preserve specific errors instead of replacing them with model recognition warnings',
+      ],
+    },
+  },
+  {
     version: '0.14.87', date: '2026-10-18',
     highlights: {
       zh: [
