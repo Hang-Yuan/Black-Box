@@ -1,6 +1,5 @@
-import { useMemo } from 'react';
+import { useState } from 'react';
 import type { ChatMessage } from '../../stores/chatStore';
-import { processUpdatePreview } from '../../lib/conversation-presentation';
 import { useT } from '../../lib/i18n';
 import { MarkdownRenderer } from '../shared/MarkdownRenderer';
 
@@ -12,10 +11,7 @@ interface Props {
 
 export function ProcessUpdateGroup({ messages, active, basePath }: Props) {
   const t = useT();
-  const preview = useMemo(
-    () => processUpdatePreview(messages[messages.length - 1]?.content ?? ''),
-    [messages],
-  );
+  const [expanded, setExpanded] = useState(false);
   const label = (active ? t('chat.processRunning') : t('chat.processUpdates'))
     .replace('{count}', String(messages.length));
 
@@ -23,6 +19,7 @@ export function ProcessUpdateGroup({ messages, active, basePath }: Props) {
     <details
       data-testid="process-update-group"
       data-active={active ? 'true' : 'false'}
+      onToggle={(event) => setExpanded(event.currentTarget.open)}
       className="group ml-[72px] mr-[72px]"
     >
       <summary className="flex cursor-pointer list-none items-center gap-2 py-1 text-left select-none">
@@ -39,17 +36,14 @@ export function ProcessUpdateGroup({ messages, active, basePath }: Props) {
         </svg>
         <span className={`h-1.5 w-1.5 flex-shrink-0 rounded-full ${active ? 'animate-pulse-soft bg-accent' : 'bg-text-tertiary/50'}`} />
         <span className="flex-shrink-0 text-[11px] font-medium text-text-muted">{label}</span>
-        {preview && (
-          <span className="min-w-0 truncate text-[11px] text-text-tertiary">{preview}</span>
-        )}
       </summary>
-      <div className="ml-4 mt-1 space-y-4 border-l border-border-subtle pl-4 text-sm text-text-muted">
+      {expanded && <div className="ml-4 mt-1 space-y-4 border-l border-border-subtle pl-4 text-sm text-text-muted">
         {messages.map((message) => (
           <div key={message.id} className="leading-relaxed">
             <MarkdownRenderer content={message.content} basePath={message.cwd || basePath} />
           </div>
         ))}
-      </div>
+      </div>}
     </details>
   );
 }

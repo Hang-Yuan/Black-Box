@@ -107,6 +107,7 @@ export function ActivityPanel() {
   const sessionStatus = useActiveTab((tab) => tab.sessionStatus);
   const activityStatus = useActiveTab((tab) => tab.activityStatus);
   const lastProgressAt = useActiveTab((tab) => tab.sessionMeta.lastProgressAt);
+  const lastStderr = useActiveTab((tab) => tab.sessionMeta.lastStderr);
   const auxiliaryModel = useActiveTab((tab) => tab.sessionMeta.configSnapshot?.auxiliaryModel);
   const loopSessionLive = useActiveTab((tab) => Boolean(
     tab.sessionMeta.stdinId && tab.sessionMeta.stdinReady,
@@ -328,6 +329,10 @@ export function ActivityPanel() {
             )}
           </div>
         </div>
+        {lastStderr && <details className="mt-2 text-xs text-text-tertiary" data-testid="runtime-stderr-details">
+          <summary className="cursor-pointer">{t('diagnostic.log')}</summary>
+          <pre className="mt-1 max-h-48 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{lastStderr}</pre>
+        </details>}
         <div
           data-testid="activity-agent-teams-control"
           className="mt-2 flex items-center justify-between gap-3 rounded-md bg-bg-secondary/45 px-2 py-1.5"

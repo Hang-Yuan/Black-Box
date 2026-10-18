@@ -136,15 +136,9 @@ describe('appearance system regressions', () => {
     expect(userAvatar).not.toContain('stroke="white"');
   });
 
-  it('keeps provider thinking as small, default-collapsed transcript rows', () => {
-    const thinkingBlock = messageBubble.slice(
-      messageBubble.indexOf('function ThinkingMsg'),
-      messageBubble.indexOf('/* PermissionMsg'),
-    );
-    expect(thinkingBlock).toContain('<details className="group">');
-    expect(thinkingBlock).not.toMatch(/<details[^>]*\sopen(?:=|\s|>)/);
-    expect(thinkingBlock).toContain('text-[11px]');
-    expect(thinkingBlock).toContain("{t('msg.thinking')}");
+  it('does not render provider-private thinking even from a legacy cache', () => {
+    expect(messageBubble).toContain("if (message.type === 'thinking') return null;");
+    expect(messageBubble).not.toContain('function ThinkingMsg');
   });
 
   it('bounds expanded Bash commands inside an internally scrollable frame', () => {

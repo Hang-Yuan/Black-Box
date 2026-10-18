@@ -124,7 +124,8 @@ describe('stdin route regressions', () => {
 
   it('de-duplicates result frames after presentation sanitization', () => {
     expect(streamProcessorSource).toContain('sanitizeAssistantTextForDisplay(msg.result)');
-    expect(streamProcessorSource).toContain('m.content === bgResultDisplayText');
+    expect(streamProcessorSource).toContain('findResultTextMessage(bgTab?.messages ?? [], bgResultDisplayText, bgTab?.sessionMeta.responseContext)');
+    expect(streamProcessorSource).toContain('findResultTextMessage(currentMessages, resultDisplayText, context)');
   });
 
   it('does not attach the removed Black Box Goal lifecycle to process exits', () => {

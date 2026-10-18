@@ -1,4 +1,5 @@
 import type { ChatMessage, SessionStatus } from '../stores/chatStore';
+import { isDiagnosticMessage, isProgressMessage } from './message-semantics';
 
 export type ConversationDisplayItem =
   | { kind: 'message'; msg: ChatMessage; idx: number }
@@ -16,7 +17,7 @@ interface IndexedMessage {
  * - Forwarded subagent frames remain available to Agent state but never enter
  *   the lead transcript.
  * - Repeated lead-agent progress is summarized in one expandable row with a
- *   live preview. The final answer remains an ordinary visible message.
+ *   neutral label. The final answer remains an ordinary visible message.
  * - Consecutive tool calls still collapse into one expandable row; this keeps
  *   mechanical detail optional without making the conversation noisy.
  */
@@ -26,7 +27,7 @@ export function buildConversationDisplayItems(
 ): ConversationDisplayItem[] {
   const visible: IndexedMessage[] = messages
     .map((msg, idx) => ({ msg, idx }))
-    .filter(({ msg }) => (msg.subAgentDepth ?? 0) === 0);
+    .filter(({ msg }) => (msg.subAgentDepth ?? 0) === 0 && msg.type !== 'thinking');
 
   const activeTurn = sessionStatus === 'running'
     || sessionStatus === 'reconnecting'
@@ -45,16 +46,19 @@ export function buildConversationDisplayItems(
     }
     const textEntries = visible
       .slice(segmentStart, segmentEnd)
-      .filter(({ msg }) => msg.role === 'assistant' && msg.type === 'text');
+      .filter(({ msg }) => msg.role === 'assistant' && msg.type === 'text' && !isDiagnosticMessage(msg));
     const isCurrentSegment = segmentEnd === visible.length;
     const hasNativeFinalBoundary = textEntries.some(({ msg }) => msg.isFinalResponse);
-    const progressEntries = hasNativeFinalBoundary
-      ? textEntries.filter(({ msg }) => !msg.isFinalResponse)
-      : isCurrentSegment && activeTurn
-        ? textEntries
-        : textEntries.slice(0, -1);
+    const progressEntries = textEntries.filter(({ msg }, index) => {
+      if (isProgressMessage(msg)) return true;
+      if (msg.isFinalResponse || msg.presentation === 'answer') return false;
+      // Legacy records without explicit semantics retain the old last-answer
+      // fallback. Explicit progress stays collapsed even when it is the only row.
+      return hasNativeFinalBoundary || (isCurrentSegment && activeTurn)
+        || index < textEntries.length - 1;
+    });
 
-    if (progressEntries.length >= 2) {
+    if (progressEntries.length >= 1) {
       const firstId = progressEntries[0].msg.id;
       processGroups.set(firstId, {
         entries: progressEntries,
@@ -123,19 +127,6 @@ export function buildConversationDisplayItems(
   return items;
 }
 
-export function processUpdatePreview(value: string, maxLength = 120): string {
-  const line = value
-    .split('\n')
-    .map((part) => part.trim())
-    .find(Boolean) ?? '';
-  const plain = line
-    .replace(/^[-#>*\s]+/, '')
-    .replace(/[`*_~]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return plain.length > maxLength ? `${plain.slice(0, maxLength)}…` : plain;
-}
-
 /** Process groups deliberately have no avatar. Group assistant prose against
  * the visible projection so hidden progress text cannot consume the one avatar
  * that should introduce the final lead-agent answer. */
@@ -155,7 +146,8 @@ export function isFirstVisibleAssistantTextInTurn(
     const previous = items[index];
     if (previous.kind !== 'message') continue;
     if (previous.msg.role === 'user') return true;
-    if (previous.msg.role === 'assistant' && previous.msg.type === 'text') return false;
+    if (previous.msg.role === 'assistant' && previous.msg.type === 'text'
+      && !isDiagnosticMessage(previous.msg)) return false;
   }
   return true;
 }

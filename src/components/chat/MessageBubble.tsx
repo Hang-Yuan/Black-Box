@@ -12,6 +12,8 @@ import { PermissionCard } from './PermissionCard';
 import { QuestionCard } from './QuestionCard';
 import { AiAvatar } from '../shared/AiAvatar';
 import { UserAvatar } from '../shared/UserAvatar';
+import { DiagnosticMessage } from './DiagnosticMessage';
+import { isDiagnosticMessage } from '../../lib/message-semantics';
 import { useSessionStore } from '../../stores/sessionStore';
 import {
   sanitizeAssistantTextForDisplay,
@@ -37,7 +39,9 @@ function safeContent(value: unknown): string {
 }
 
 export const MessageBubble = memo(function MessageBubble({ message, isFirstInGroup = true, basePath }: Props) {
+  if (message.type === 'thinking') return null;
   if (message.role === 'user') return <UserMsg message={message} />;
+  if (isDiagnosticMessage(message)) return <DiagnosticMessage message={message} />;
   if (message.role === 'system' && message.commandType === 'processing') return <CommandProcessingCard message={message} />;
   if (message.role === 'system' && message.commandType) return <CommandFeedbackMsg message={message} />;
   // Unresolved question/plan_review cards are rendered as floating overlays
@@ -48,7 +52,6 @@ export const MessageBubble = memo(function MessageBubble({ message, isFirstInGro
   if (message.type === 'plan_review' && !message.resolved) return null;
   if (message.type === 'plan_review') return <PlanReviewCard message={message} />;
   if (message.type === 'tool_use') return <ToolUseMsg message={message} />;
-  if (message.type === 'thinking') return <ThinkingMsg message={message} />;
   if (message.type === 'tool_result') return <ToolResultMsg message={message} />;
   // Unresolved permission cards are rendered as floating overlays above InputBar
   if (message.type === 'permission' && !message.resolved && message.interactionState !== 'resolved') return null;
@@ -1002,33 +1005,6 @@ function ToolResultMsg({ message }: Props) {
           {content}
         </pre>
       )}
-    </div>
-  );
-}
-
-/* ================================================================
-   ThinkingMsg — minimal collapsible
-   ================================================================ */
-function ThinkingMsg({ message }: Props) {
-  const t = useT();
-  return (
-    <div className="ml-[72px] mr-[72px]">
-      <details className="group">
-        <summary className="flex items-center gap-1.5 py-1
-          cursor-pointer text-[11px] text-text-tertiary list-none select-none">
-          <svg width="10" height="10" viewBox="0 0 10 10" fill="none"
-            stroke="currentColor" strokeWidth="1.5"
-            className="transition-transform duration-150 group-open:rotate-90">
-            <path d="M3 2l4 3-4 3" />
-          </svg>
-          {t('msg.thinking')}
-        </summary>
-        <pre className="ml-5 mt-0.5 text-[11px] text-text-tertiary
-          whitespace-pre-wrap max-h-48 overflow-y-auto
-          font-mono leading-relaxed">
-          {safeContent(message.content)}
-        </pre>
-      </details>
     </div>
   );
 }

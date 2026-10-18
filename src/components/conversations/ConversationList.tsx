@@ -565,7 +565,7 @@ export function ConversationList() {
       ) {
         return;
       }
-      const { messages, agents, contextInputTokens, contextOutputTokens, nativeGoal } = parseSessionMessages(rawMessages);
+      const { messages, agents, contextInputTokens, contextOutputTokens, nativeGoal, responseContext } = parseSessionMessages(rawMessages);
       setSessionMeta(sessionId, {
         // A durable disk transcript remains a valid resume target even when
         // its only visible assistant output is a tool card or its compact
@@ -574,7 +574,7 @@ export function ConversationList() {
           (message) => message.role === 'user' || message.role === 'assistant',
         ),
         contextInputTokens, contextOutputTokens,
-        nativeGoal,
+        nativeGoal, responseContext,
         hydratingFromDisk: false,
         hydrationGeneration: undefined,
       });

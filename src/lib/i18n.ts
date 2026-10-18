@@ -496,6 +496,12 @@ const messages: Record<Locale, Record<string, string>> = {
     'chat.apiRetryAttemptOnly': '第 {attempt} 次',
     'chat.apiRetryDelay': '{delay} 秒后重试',
     'chat.processUpdates': '{count} 条过程更新',
+    'diagnostic.compact': '上下文压缩异常，本轮已中断',
+    'diagnostic.compactHelp': '自动压缩后上下文反复达到上限。可检查大段工具输出，或生成交接摘要后继续。',
+    'diagnostic.error': '运行遇到错误',
+    'diagnostic.info': '系统提示',
+    'diagnostic.log': '运行日志',
+    'diagnostic.details': '查看详细信息',
     'chat.processRunning': '正在执行 · {count} 条过程更新',
 
     // Agent panel
@@ -2016,6 +2022,12 @@ const messages: Record<Locale, Record<string, string>> = {
     'chat.apiRetryAttemptOnly': 'attempt {attempt}',
     'chat.apiRetryDelay': 'retry in {delay}s',
     'chat.processUpdates': '{count} process update(s)',
+    'diagnostic.compact': 'Repeated context compaction interrupted this turn',
+    'diagnostic.compactHelp': 'The context repeatedly filled after compaction. Check large tool outputs or prepare a handoff summary to continue.',
+    'diagnostic.error': 'The run encountered an error',
+    'diagnostic.info': 'System notice',
+    'diagnostic.log': 'Runtime log',
+    'diagnostic.details': 'View details',
     'chat.processRunning': 'Working · {count} process update(s)',
 
     // Agent panel

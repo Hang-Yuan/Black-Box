@@ -1062,19 +1062,6 @@ export function ChatPanel() {
     ),
     [messages],
   );
-  const liveAssistantTextIsFirstInTurn = useMemo(() => {
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-      const message = messages[index];
-      if (message.role === 'user') return true;
-      if (
-        message.role === 'assistant'
-        && message.type === 'text'
-        && (message.subAgentDepth ?? 0) === 0
-        && message.content.trim().length > 0
-      ) return false;
-    }
-    return true;
-  }, [messages]);
   const conversationTurnKeys = useMemo(
     () => buildConversationTurnKeys(messages),
     [messages],
@@ -1092,7 +1079,6 @@ export function ChatPanel() {
   )?.path;
 
   const find = useFindInPage(scrollRef);
-  const thinkingPreRef = useRef<HTMLPreElement>(null);
   const isNearBottomRef = useRef(true);
   // When user scrolls up via wheel, suppress auto-scroll until they return to bottom
   const userScrollingUpRef = useRef(false);
@@ -1228,14 +1214,6 @@ export function ChatPanel() {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
   }, [messages, partialText, partialThinking, activityStatus]);
-
-  // Auto-scroll the internal thinking <pre> to bottom as new content streams in
-  useEffect(() => {
-    const el = thinkingPreRef.current;
-    if (el && partialThinking) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [partialThinking]);
 
   return (
     <div className="flex flex-col h-full">
@@ -1445,40 +1423,6 @@ export function ChatPanel() {
                 </div>
               );
             })}
-            {/* Streaming thinking — auto-collapse as soon as assistant text becomes visible. */}
-            {isStreaming && partialThinking && (() => {
-              const hasVisiblePartialText = partialText.trim().length > 0;
-              return (
-              <div
-                className="ml-[72px] mr-[72px] mt-1"
-                data-conversation-anchor-id="live-thinking"
-                data-conversation-turn-key={conversationTurnKeys[conversationTurnKeys.length - 1]}
-              >
-                <details
-                  key={hasVisiblePartialText ? 'collapsed' : 'open'}
-                  {...(!hasVisiblePartialText ? { open: true } : {})}
-                  className="group"
-                >
-                  <summary className="flex items-center gap-1.5 py-1
-                    cursor-pointer text-[11px] text-text-tertiary list-none select-none">
-                    <svg width="10" height="10" viewBox="0 0 10 10" fill="none"
-                      stroke="currentColor" strokeWidth="1.5"
-                      className="transition-transform duration-150 group-open:rotate-90">
-                      <path d="M3 2l4 3-4 3" />
-                    </svg>
-                    {t('msg.thinking')}
-                    <span className="inline-block w-1.5 h-3 bg-text-tertiary ml-0.5
-                      animate-pulse-soft rounded-sm" />
-                  </summary>
-                  <pre ref={thinkingPreRef} className="ml-5 mt-0.5 text-[11px] text-text-tertiary
-                    whitespace-pre-wrap max-h-48 overflow-y-auto
-                    font-mono leading-relaxed">
-                    {partialThinking}
-                  </pre>
-                </details>
-              </div>
-              );
-            })()}
             {isStreaming && partialText && (() => {
               // Hide streaming text while an unresolved question is pending —
               // the CLI may keep sending text_delta events for the next turn's
@@ -1500,9 +1444,9 @@ export function ChatPanel() {
                 data-conversation-anchor-id="live-text"
                 data-conversation-turn-key={conversationTurnKeys[conversationTurnKeys.length - 1]}
               >
-                <MessageBubble
-                  message={partialMessage}
-                  isFirstInGroup={liveAssistantTextIsFirstInTurn}
+                <ProcessUpdateGroup
+                  messages={[partialMessage]}
+                  active
                   basePath={sessionMeta.cwdSnapshot}
                 />
               </div>

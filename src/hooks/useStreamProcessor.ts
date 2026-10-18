@@ -1,4 +1,5 @@
 import { projectExecutionEvent } from '../lib/execution-state';
+import { assistantMessageSemantics, findResultTextMessage, responseContextForEvent } from '../lib/message-semantics';
 import { useCallback, useRef, type MutableRefObject } from 'react';
 import { APP_NAME } from '../lib/edition';
 import { useChatStore, generateMessageId, type ChatMessage } from '../stores/chatStore';
@@ -73,6 +74,13 @@ import {
 import { applyNativeGoalAttachment, settleNativeGoal } from '../lib/native-goal';
 import { isHumanPromptStreamEvent, preferMessageCwd } from '../lib/message-cwd';
 import { scheduleTerminalTranscriptReconciliation } from '../lib/live-transcript-sync';
+
+function liveAssistantSemantics(tabId: string, msg: any) {
+  const tab = useChatStore.getState().getTab(tabId);
+  const id = msg.message?.id || msg.uuid;
+  const owned = id && tab?.messages.find((message) => message.id.startsWith(`${id}_text_`));
+  return assistantMessageSemantics(msg, owned?.responseContext ?? tab?.sessionMeta.responseContext);
+}
 
 function resolvedStreamMessageCwd(tabId: string, msg: any): string | undefined {
   const meta = useChatStore.getState().getTab(tabId)?.sessionMeta;
@@ -303,8 +311,11 @@ export function applyLateAssistantSupplement(tabId: string, msg: any): void {
       }
       continue;
     }
+    const meta = store.getTab(tabId)?.sessionMeta;
+    const context = existing?.responseContext
+      ?? (msg.__executionId === meta?.executionId ? meta?.responseContext : undefined);
     store.addMessage(tabId, { id, role: 'assistant', type: 'text', content,
-      isFinalResponse: msg.message?.stop_reason === 'end_turn',
+      ...assistantMessageSemantics(msg, context),
       timestamp: existing?.timestamp ?? Date.now(),
       cwd });
   }
@@ -1362,6 +1373,10 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
       applyLateAssistantSupplement(tabId, msg);
       return false;
     }
+    const responseContext = responseContextForEvent(msg, tab?.sessionMeta.responseContext);
+    if (responseContext !== tab?.sessionMeta.responseContext) {
+      useChatStore.getState().setSessionMeta(tabId, { responseContext });
+    }
     if (execution.progress && tab && !tab.sessionMeta.teardownReason && tab.sessionStatus !== 'stopping') {
       if (tab.sessionStatus !== 'running') useChatStore.getState().setSessionStatus(tabId, 'running');
     }
@@ -1757,9 +1772,7 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
               id: textId,
               role: 'assistant', type: 'text',
               content: displayText,
-              isFinalResponse: !bgApiErrorMessage
-                && msg.message?.stop_reason === 'end_turn',
-              isApiErrorMessage: bgApiErrorMessage,
+              ...liveAssistantSemantics(tabId, msg),
               subAgentDepth: bgAgentDepth,
               timestamp: Date.now(),
               cwd: resolvedStreamMessageCwd(tabId, msg),
@@ -2222,16 +2235,16 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
         if (bgResultDisplayText && !isCliPlaceholder(bgResultDisplayText)) {
           // Only add if not already delivered via 'assistant' event
           const bgTab = store.getTab(tabId);
-          const bgIsDuplicate = bgTab?.messages.some(
-            (m) => m.role === 'assistant' && m.type === 'text'
-              && m.content === bgResultDisplayText,
-          );
-          if (!bgIsDuplicate) {
+          const bgDuplicate = findResultTextMessage(bgTab?.messages ?? [], bgResultDisplayText, bgTab?.sessionMeta.responseContext);
+          const semantics = assistantMessageSemantics(msg, bgTab?.sessionMeta.responseContext);
+          if (bgDuplicate) {
+            store.updateMessage(tabId, bgDuplicate.id, semantics);
+          } else {
             store.addMessage(tabId, {
               id: msg.uuid || generateMessageId(),
               role: 'assistant', type: 'text',
               content: bgResultDisplayText,
-              isFinalResponse: true,
+              ...semantics,
               timestamp: Date.now(),
               cwd: resolvedStreamMessageCwd(tabId, msg),
             });
@@ -2356,6 +2369,8 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
             role: 'system',
             type: 'text',
             content: formatErrorForUser(msg.message || msg.error || 'System error'),
+            presentation: 'diagnostic',
+            isApiErrorMessage: true,
             timestamp: Date.now(),
           });
         } else if (msg.subtype === 'api_retry') {
@@ -2870,6 +2885,8 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
             role: 'system',
             type: 'text',
             content: formatErrorForUser(rawError),
+            presentation: 'diagnostic',
+            isApiErrorMessage: true,
             timestamp: Date.now(),
           });
         } else if (msg.subtype === 'api_retry') {
@@ -3070,9 +3087,7 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
               role: 'assistant',
               type: 'text',
               content: displayText,
-              isFinalResponse: !apiErrorMessage
-                && msg.message?.stop_reason === 'end_turn',
-              isApiErrorMessage: apiErrorMessage,
+              ...liveAssistantSemantics(tabId, msg),
               subAgentDepth: agentDepth,
               timestamp: Date.now(),
               cwd: resolvedStreamMessageCwd(tabId, msg),
@@ -3308,7 +3323,8 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
           const content = msg.message?.content;
           const isToolResult = Array.isArray(content)
             && content.some((b: any) => b.type === 'tool_result');
-          if (msg.uuid && !isToolResult && !internalRunnerRecovery) {
+          if (msg.uuid && !isToolResult && !internalRunnerRecovery
+            && responseContextForEvent(msg)?.kind === 'human') {
             const allMsgs = useChatStore.getState().getTab(tabId)?.messages ?? [];
             for (let i = allMsgs.length - 1; i >= 0; i--) {
               if (allMsgs[i].role === 'user') {
@@ -3791,17 +3807,18 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
         // not surface to the user.
         if (resultDisplayText && !pendingCmdMsgId && !isCliPlaceholder(resultDisplayText)) {
           const currentMessages = (useChatStore.getState().getTab(tabId)?.messages ?? []);
-          const isDuplicate = currentMessages.some(
-            (m) => m.role === 'assistant' && m.type === 'text'
-              && m.content === resultDisplayText,
-          );
-          if (!isDuplicate) {
+          const context = useChatStore.getState().getTab(tabId)?.sessionMeta.responseContext;
+          const duplicate = findResultTextMessage(currentMessages, resultDisplayText, context);
+          const semantics = assistantMessageSemantics(msg, context);
+          if (duplicate) {
+            useChatStore.getState().updateMessage(tabId, duplicate.id, semantics);
+          } else {
             addMessage({
               id: msg.uuid || generateMessageId(),
               role: 'assistant',
               type: 'text',
               content: resultDisplayText,
-              isFinalResponse: true,
+              ...semantics,
               subAgentDepth: agentDepth,
               timestamp: Date.now(),
               cwd: resolvedStreamMessageCwd(tabId, msg),
@@ -3833,8 +3850,8 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
             || fgWasStopping;
           const msgs = useChatStore.getState().getTab(tabId)?.messages ?? [];
           const lastMsg = msgs[msgs.length - 1];
-          const duplicate = lastMsg?.role === 'system'
-            && (lastMsg.content === errorText || lastMsg.commandType === 'error');
+          const duplicate = lastMsg?.isApiErrorMessage === true || (lastMsg?.role === 'system'
+            && (lastMsg.content === errorText || lastMsg.commandType === 'error'));
           if (!duplicate) {
             addMessage({
               id: generateMessageId(),

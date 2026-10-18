@@ -3,7 +3,6 @@ import type { ChatMessage } from '../../stores/chatStore';
 import {
   buildConversationDisplayItems,
   isFirstVisibleAssistantTextInTurn,
-  processUpdatePreview,
 } from '../conversation-presentation';
 
 function message(
@@ -101,10 +100,6 @@ describe('conversation presentation', () => {
       'process_group',
       'tool_group',
     ]);
-  });
-
-  it('builds a short plain-text preview from markdown', () => {
-    expect(processUpdatePreview('## **Checking** `runtime`\nmore')).toBe('Checking runtime');
   });
 
   it('keeps the lead avatar on the final answer after hidden process updates', () => {

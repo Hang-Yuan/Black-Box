@@ -17,6 +17,7 @@ import {
 import { unwrapInterruptedContinuationPrompt } from './interrupted-continuation';
 import { deriveNativeGoalState, type NativeGoalState } from './native-goal';
 import { preferMessageCwd } from './message-cwd';
+import { assistantMessageSemantics, mergeMessageSemantics, responseContextForEvent, type ResponseContext } from './message-semantics';
 
 export interface AgentData {
   id: string;
@@ -36,6 +37,7 @@ export interface AgentData {
 }
 
 export interface LoadedSession {
+  responseContext?: ResponseContext;
   messages: ChatMessage[];
   agents: AgentData[];
   mainAgentStartTime: number;
@@ -74,6 +76,8 @@ function isSystemText(text: string): boolean {
 /** Parse raw JSONL messages into structured session data */
 export function parseSessionMessages(rawMessages: any[]): LoadedSession {
   const messages: ChatMessage[] = [];
+  let responseContext: ResponseContext | undefined;
+  const messageContexts = new Map<string, ResponseContext | undefined>();
   const agents: AgentData[] = [];
   const nativeGoal = deriveNativeGoalState(rawMessages);
 
@@ -167,6 +171,7 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
   };
 
   for (const msg of rawMessages) {
+    responseContext = responseContextForEvent(msg, responseContext);
     // Skip system-injected meta messages
     if (msg.isMeta) continue;
 
@@ -383,6 +388,10 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
         const logicalMessageId = typeof msg.message?.id === 'string' && msg.message.id.trim()
           ? msg.message.id.trim()
           : msg.uuid;
+        if (logicalMessageId && !messageContexts.has(logicalMessageId) && !forwardedSubagentEvent) {
+          messageContexts.set(logicalMessageId, responseContext);
+        }
+        const ownedContext = logicalMessageId ? messageContexts.get(logicalMessageId) : responseContext;
         for (const [blockIdx, block] of blocks.entries()) {
           if (block.type === 'text') {
             if (forwardedSubagentEvent) {
@@ -407,9 +416,7 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
               role: 'assistant',
               type: 'text',
               content: displayText,
-              isFinalResponse: msg.isApiErrorMessage !== true
-                && msg.message?.stop_reason === 'end_turn',
-              isApiErrorMessage: msg.isApiErrorMessage === true,
+              ...assistantMessageSemantics(msg, ownedContext),
               timestamp: normalizeSessionTimestamp(msg.timestamp),
               cwd: typeof msg.cwd === 'string' && msg.cwd.trim() ? msg.cwd : undefined,
             };
@@ -422,7 +429,7 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
                 content: existing.isFinalResponse && existing.content.startsWith(textMessage.content)
                   ? existing.content : textMessage.content,
                 timestamp: existing.timestamp,
-                isFinalResponse: existing.isFinalResponse || textMessage.isFinalResponse,
+                ...mergeMessageSemantics(existing, textMessage),
               };
             } else messages.push(textMessage);
           } else if (block.type === 'tool_use') {
@@ -530,7 +537,7 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
   const boundary = boundaryFromEnd < 0 ? -1 : rawMessages.length - boundaryFromEnd - 1;
   const lastUsage = rawMessages.slice(boundary + 1).reverse().find((record) => record.type === 'assistant'
     && !record.parent_tool_use_id && record.message?.usage)?.message.usage;
-  return { messages, agents, mainAgentStartTime: sessionStartTime,
+  return { messages, agents, mainAgentStartTime: sessionStartTime, responseContext,
     contextInputTokens: lastUsage ? effectiveContextInputTokens(lastUsage) : undefined,
     contextOutputTokens: lastUsage?.output_tokens,
     nativeGoal };

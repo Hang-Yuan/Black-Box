@@ -7,6 +7,7 @@ import { sanitizeAssistantTextForDisplay } from '../lib/presentation-sanitizer';
 import type { PermissionUpdate } from '../lib/permission-suggestions';
 import type { NativeGoalState } from '../lib/native-goal';
 import { preferMessageCwd } from '../lib/message-cwd';
+import { mergeMessageSemantics, type MessagePresentation, type ResponseContext } from '../lib/message-semantics';
 
 // --- Types ---
 
@@ -70,6 +71,9 @@ export interface ChatMessage {
   /** Provider-generated terminal error. It is visible diagnostic text, not a
    * successful lead answer and must not close the user's turn. */
   isApiErrorMessage?: boolean;
+  presentation?: MessagePresentation;
+  nativeStopReason?: string;
+  responseContext?: ResponseContext;
   timestamp: number;
   /** Working directory that was authoritative when this message was emitted.
    *  Relative file references must resolve against this snapshot after reload. */
@@ -116,6 +120,9 @@ export interface ChatMessage {
 }
 
 export interface SessionMeta {
+  responseContext?: ResponseContext;
+  /** Bounded process diagnostic; never copied into assistant prose. */
+  lastStderr?: string;
   model?: string;
   cost?: number;
   duration?: number;
@@ -628,7 +635,7 @@ export const useChatStore = create<ChatState>()((set, get) => ({
             ...m,
             ...displayMessage,
             cwd: preferMessageCwd(m.cwd, displayMessage.cwd),
-            isFinalResponse: m.isFinalResponse || displayMessage.isFinalResponse,
+            ...mergeMessageSemantics(m, displayMessage),
           } : m)
           : [...tab.messages, displayMessage];
         return { ...tab, messages, waitingFor: deriveLiveWaitingFor(tab.sessionStatus, messages) };
@@ -656,7 +663,7 @@ export const useChatStore = create<ChatState>()((set, get) => ({
             ...m,
             ...updates,
             cwd: preferMessageCwd(m.cwd, updates.cwd),
-            isFinalResponse: m.isFinalResponse || updates.isFinalResponse,
+            ...mergeMessageSemantics(m, updates),
           } : m,
         );
         return { ...tab, messages, waitingFor: deriveLiveWaitingFor(tab.sessionStatus, messages) };
@@ -782,7 +789,13 @@ export const useChatStore = create<ChatState>()((set, get) => ({
     set((state) => {
       const result = updateTab(state.tabs, tabId, (tab) => ({
         ...tab,
-        sessionMeta: { ...tab.sessionMeta, ...meta },
+        sessionMeta: {
+          ...tab.sessionMeta,
+          // Explicitly submitted input starts a human/peer turn before the CLI
+          // echo arrives; do not inherit an earlier monitor's classification.
+          ...(meta.activeTurnInput ? { responseContext: { kind: 'human' as const }, lastStderr: undefined } : {}),
+          ...meta,
+        },
       }));
       return result ?? state;
     }),

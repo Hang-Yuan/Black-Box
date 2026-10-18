@@ -491,8 +491,8 @@ function App() {
           if (useSessionStore.getState().selectedSessionId !== sessionId) {
             return { switchedTo: sessionId, aborted: true, note: 'User switched away during load' };
           }
-          const { messages, agents, contextInputTokens, contextOutputTokens, nativeGoal } = parseSessionMessages(rawMessages);
-          setSessionMeta(sessionId, { contextInputTokens, contextOutputTokens, nativeGoal });
+          const { messages, agents, contextInputTokens, contextOutputTokens, nativeGoal, responseContext } = parseSessionMessages(rawMessages);
+          setSessionMeta(sessionId, { contextInputTokens, contextOutputTokens, nativeGoal, responseContext });
           for (const agent of agents) useAgentStore.getState().upsertAgent(agent);
           for (const message of messages) {
             if ((message as any).toolResultContent) {

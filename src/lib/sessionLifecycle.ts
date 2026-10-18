@@ -32,6 +32,7 @@ import {
   type ThinkingLevel,
 } from '../stores/settingsStore';
 import { clearSessionPermissionGrants } from './session-permission-grants';
+import { recordSessionStderr } from './runtime-diagnostics';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -537,6 +538,7 @@ export async function spawnSession(params: SpawnParams): Promise<SpawnResult> {
 
     // 3b. Stderr listener
     const unlistenStderr = await onClaudeStderr(stdinId, (line: string) => {
+      recordSessionStderr(useSessionStore.getState().getTabForStdin(stdinId) ?? undefined, line);
       onStderr(line);
     });
     rollbacks.push(unlistenStderr);

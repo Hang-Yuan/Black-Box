@@ -15,6 +15,11 @@ export function sameTranscriptMessage(left: ChatMessage, right: ChatMessage): bo
     && left.toolCompleted === right.toolCompleted
     && left.isFinalResponse === right.isFinalResponse
     && left.isApiErrorMessage === right.isApiErrorMessage
+    && left.presentation === right.presentation
+    && left.nativeStopReason === right.nativeStopReason
+    && left.responseContext?.kind === right.responseContext?.kind
+    && left.responseContext?.triggerId === right.responseContext?.triggerId
+    && left.responseContext?.taskId === right.responseContext?.taskId
     && left.resolved === right.resolved
     && left.interactionState === right.interactionState
     && left.cwd === right.cwd
@@ -77,6 +82,7 @@ export function hasLeadResponseAfterLatestUser(messages: readonly ChatMessage[])
       message.role === 'assistant'
       && message.type === 'text'
       && message.isFinalResponse
+      && message.responseContext?.kind !== 'monitor-progress'
       && (message.subAgentDepth ?? 0) === 0
     ) {
       latestLeadFinalAt = Math.max(latestLeadFinalAt, message.timestamp || 0);

@@ -24,7 +24,7 @@ import {
 } from '../../lib/api-provider';
 import { useProviderStore } from '../../stores/providerStore';
 import { PROVIDER_PRESETS } from '../../lib/provider-presets';
-import { stripAnsi } from '../../lib/strip-ansi';
+import { recordSessionStderr } from '../../lib/runtime-diagnostics';
 import { usePlanPanelStore } from './ChatPanel';
 import { buildInterruptedContinuationPrompt } from '../../lib/interrupted-continuation';
 import { PlanReviewCard } from './PlanReviewCard';
@@ -1698,27 +1698,12 @@ export function InputBar() {
 
   // Handle stderr lines — detect permission prompts and other interactive requests
   const handleStderrLine = useCallback((line: string, sid: string) => {
-    if (sid) {
-      const ownerTabId = useSessionStore.getState().getTabForStdin(sid);
-      const activeTabId = useSessionStore.getState().selectedSessionId;
-      if (ownerTabId && ownerTabId !== activeTabId) {
-        const clean = stripAnsi(line).trim();
-        if (clean) {
-          useChatStore.getState().addMessageToCache(ownerTabId, {
-            id: generateMessageId(),
-            role: 'system',
-            type: 'text',
-            content: `[stderr] ${clean}`,
-            timestamp: Date.now(),
-          });
-        }
-        return;
-      }
-    }
-
-    // Strip ANSI escape codes so regex matching works on raw text
-    const clean = stripAnsi(line).trim();
+    const activeTabId = useSessionStore.getState().selectedSessionId;
+    const ownerTabId = sid ? useSessionStore.getState().getTabForStdin(sid) : activeTabId;
+    const clean = recordSessionStderr(ownerTabId ?? undefined, line);
     console.log('[BLACKBOX:stderr]', clean);
+    // An orphan/background process cannot write to the selected conversation.
+    if (!ownerTabId || ownerTabId !== activeTabId) return;
 
     // Track last non-trivial stderr line for error reporting on unexpected exit
     if (clean && !/^\s*$/.test(clean)) {
