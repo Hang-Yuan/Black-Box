@@ -1,12 +1,12 @@
 ---
 title: 会话互发消息与 Computer Use
-status: development
-updated: 2026-10-16
+status: local-release
+updated: 2026-10-18
 ---
 
 # 会话互发消息与 Computer Use
 
-本功能位于 `feat/conversation-messaging-computer-use` 开发分支，基于 0.14.84 源码。当前覆盖交互会话；尚未发布安装包。Claude CLI 继续负责会话推理和执行，Black Box 通过会话绑定的 `blackbox_host` MCP 服务提供消息与电脑工具。
+本功能位于 `feat/conversation-messaging-computer-use` 开发分支，纳入 0.14.85 本地版本。当前覆盖交互会话；发布包与安装状态由独立发布回执记录。Claude CLI 继续负责会话推理和执行，Black Box 通过会话绑定的 `blackbox_host` MCP 服务提供消息与电脑工具。
 
 ## 入口与使用
 

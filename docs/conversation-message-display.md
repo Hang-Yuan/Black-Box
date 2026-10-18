@@ -6,7 +6,7 @@ updated: 2026-10-18
 
 # 会话消息来源与显示边界
 
-本改动位于 `feat/conversation-messaging-computer-use`，基于 0.14.84 源码。实现与回放验收已经完成，尚未打包或安装到生产应用。
+本改动位于 `feat/conversation-messaging-computer-use`，纳入 0.14.85 本地版本。实现与回放验收已经完成；发布包与安装状态由独立发布回执记录。
 
 ## 显示规则
 
@@ -52,6 +52,6 @@ updated: 2026-10-18
 
 - 原生 Monitor 的模型唤醒次数：本改动只调整消息归属和显示。监视脚本每次输出 `PROGRESS` 仍可能触发原生 CLI 推理；需要在事件生产或投递入口另行治理。
 - 夜间任务首次运行失败、`unrecognized_model` 模型映射、Autocompact 反复压缩：诊断可见性已处理，其执行根因继续独立追踪。
-- 发布包、升级安装和生产会话运行验收：尚未执行。生产 `/Applications/Black Box.app` 仍为 0.14.83。
+- 发布包、升级安装和生产会话运行验收：按 0.14.85 发布流程独立核验；回执位于本机 `~/.codex/runs/blackbox-install-20261018/`。
 
 本次未更改启动内容预算、人格文件、夜间排程或原生 Monitor 工具。

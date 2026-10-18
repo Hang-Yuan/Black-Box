@@ -19,6 +19,21 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.85', date: '2026-10-18',
+    highlights: {
+      zh: [
+        '会话可互发消息：保留来源、按目标空闲状态排队，支持逐次或按方向授权',
+        '新增浏览器和 macOS 电脑控制入口，支持会话授权、连接检查与停止全部控制',
+        '监视进度和过程文字默认折叠，正式答复保持可见；运行日志与异常使用独立诊断区域',
+      ],
+      en: [
+        'Conversations can exchange messages with source attribution, idle-target queues, and per-request or directional authorization',
+        'Browser and macOS computer controls support session authorization, connection checks, and stopping all control',
+        'Monitor progress and process text stay collapsed while final answers remain visible; runtime logs and errors have separate diagnostic views',
+      ],
+    },
+  },
+  {
     version: '0.14.84', date: '2026-10-08',
     highlights: {
       zh: [
