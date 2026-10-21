@@ -265,11 +265,14 @@ export function CliTab() {
     }
   }, []);
 
-  const prepareCliMaintenance = useCallback(async (): Promise<boolean> => {
+  const prepareCliMaintenance = useCallback(async (operation: 'update' | 'reinstall'): Promise<boolean> => {
     const blockers = await bridge.getCliUpdateBlockers();
     if (blockers.maintenanceInProgress) {
       throw new Error('CLI_MAINTENANCE_BUSY');
     }
+    // Reinstallation may repair the current executable; only native updates
+    // with immutable version files can preserve every active session.
+    if (operation === 'update' && blockers.supportsLiveUpdate) return true;
     if (blockers.runningAutomation) {
       throw new Error(`CLI_UPDATE_BLOCKED_AUTOMATION: ${t('cli.updateBlockedAutomation')}`);
     }
@@ -310,7 +313,7 @@ export function CliTab() {
     setPhase('idle');
 
     try {
-      if (!await prepareCliMaintenance()) return;
+      if (!await prepareCliMaintenance('update')) return;
     } catch (e) {
       setErrorMsg(
         `${t('cli.stopSessionsFailed')} ${stripAnsi(String(e))}`.trim(),
@@ -367,7 +370,7 @@ export function CliTab() {
     setDownloadPercent(0);
     setPhase('configuring');
     try {
-      if (!await prepareCliMaintenance()) return;
+      if (!await prepareCliMaintenance('reinstall')) return;
     } catch (e) {
       setErrorMsg(
         `${t('cli.stopSessionsFailed')} ${stripAnsi(String(e))}`.trim(),
@@ -456,6 +459,9 @@ export function CliTab() {
               <div className="mt-0.5 text-text-primary font-medium">{lifecycle.autoUpdates ? t('cli.autoUpdatesOn') : t('cli.autoUpdatesOff')}</div>
             </div>
           </div>
+          {lifecycle.supportsLiveUpdate && (
+            <p className="pt-1.5 border-t border-border-subtle text-[11px] leading-5 text-text-muted">{t('cli.liveUpdateHint')}</p>
+          )}
           {!lifecycle.canUpdateInApp && lifecycle.updateCommand && (
             <div className="pt-1.5 border-t border-border-subtle">
               <div className="text-[10px] text-text-tertiary">{t('cli.manualUpdate')}</div>

@@ -2,6 +2,7 @@ import { useAgentStore, isAgentActive } from './agentStore';
 import { create } from 'zustand';
 import { useSessionStore } from './sessionStore';
 import type { ApiRetryStatus } from '../lib/api-retry';
+import type { CompactionState } from '../lib/compaction-state';
 import type { FileAttachment } from '../hooks/useFileAttachments';
 import { sanitizeAssistantTextForDisplay } from '../lib/presentation-sanitizer';
 import type { PermissionUpdate } from '../lib/permission-suggestions';
@@ -186,6 +187,8 @@ export interface SessionMeta {
   lastProgressAt?: number;
   preflightPrompt?: string;
   recoveryPhase?: 'compacting' | 'resuming' | 'first_event';
+  /** Native compact lifecycle; heartbeat time is separate from output progress. */
+  compaction?: CompactionState;
   contextRemaining?: number;
   backgroundExecutionOnly?: boolean;
   executionId?: string;

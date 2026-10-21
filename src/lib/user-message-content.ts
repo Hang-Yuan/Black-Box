@@ -5,6 +5,15 @@ import { unwrapInterruptedContinuationPrompt } from './interrupted-continuation'
 const IMAGE_DETAIL_INSTRUCTION = 'Read the original for layout. For small text, read only the relevant original-resolution detail crops (source x/y coordinates in filenames):';
 const isFilePath = (line: string) => line.startsWith('/') || /^[A-Za-z]:[\\/]/.test(line) || line.startsWith('\\\\');
 
+function isGeneratedDetail(name: string, source: MessageAttachment): boolean {
+  // createImageDetails retains the original stem; save_temp_file adds a
+  // millisecond timestamp and counter. Dropped originals may live outside tmp.
+  const detail = name.match(/^(.+)-detail-[1-9]\d*-x\d+-y\d+_\d{13,}\.png$/i);
+  if (!detail) return false;
+  const stem = source.name.replace(/\.[^.]+$/, '');
+  return detail[1] === stem || detail[1] === stem.replace(/_\d{13,}$/, '');
+}
+
 /** Project the app's outbound attachment envelope without changing transport
  * bytes. Both ordinary user records and queued_command receipts use it. */
 export function parseUserMessageContent(prompt: string): {
@@ -30,8 +39,7 @@ export function parseUserMessageContent(prompt: string): {
       const name = path.split(/[\\/]/).pop() || path;
       // Only the generated crop group immediately following our instruction
       // belongs to the preceding image. Similarly named user files stay visible.
-      if (detailSource && /^image-detail-\d+-x\d+-y\d+_\d+\.png$/.test(name)
-        && path.slice(0, -name.length) === detailSource.path.slice(0, -detailSource.name.length)) {
+      if (detailSource && isGeneratedDetail(name, detailSource)) {
         (detailSource.detailPaths ??= []).push(path);
         continue;
       }

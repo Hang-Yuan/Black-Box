@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const bridgeMock = vi.hoisted(() => ({
+  resolveFileReference: vi.fn(async () => null),
   readFileTree: vi.fn(),
   getFileSize: vi.fn(),
   readFileContent: vi.fn(),

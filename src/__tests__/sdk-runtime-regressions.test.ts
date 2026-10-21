@@ -21,7 +21,8 @@ const questionCard = readFileSync(
 describe('selected Claude CLI as the SDK runtime', () => {
   it('health-checks version and the stream-json control contract before selection', () => {
     expect(resolver).toContain('pub fn probe_sdk_runtime(');
-    expect(resolver).toContain('cli_cmd_with_timeout(path, &["--version"], 5)');
+    expect(resolver).toContain('cli_cmd_with_timeout(probe_path, &["--version"], 5)');
+    expect(resolver).toContain('let probe_path = execution_path.as_path();');
     expect(resolver).toContain('help.contains("--input-format")');
     expect(resolver).toContain('&["--permission-prompt-tool", "stdio", "--version"]');
     expect(resolver).toContain('pub fn resolve_sdk_runtime() -> Result<SdkRuntime, String>');
@@ -33,7 +34,7 @@ describe('selected Claude CLI as the SDK runtime', () => {
     const end = rust.indexOf('\\n#[tauri::command]\\nasync fn send_stdin', start);
     const sessionStart = rust.slice(start, end);
     expect(sessionStart).toContain('let sdk_runtime = resolve_claude_sdk_runtime()?;');
-    expect(sessionStart).toContain('let claude_bin = sdk_runtime.path.clone();');
+    expect(sessionStart).toContain('let claude_bin = sdk_runtime.execution_path.clone();');
     expect(sessionStart).toContain('"--print".to_string()');
     expect(sessionStart).not.toContain('"claude".to_string()');
     expect(sessionStart).not.toContain('"claude.cmd".to_string()');
@@ -45,7 +46,7 @@ describe('selected Claude CLI as the SDK runtime', () => {
     const titleStart = rust.indexOf('async fn generate_session_title(');
     const titleEnd = rust.indexOf('\n#[tauri::command]\nasync fn open_terminal_login', titleStart);
     const titleGeneration = rust.slice(titleStart, titleEnd);
-    expect(titleGeneration).toContain('let claude_bin = resolve_claude_sdk_runtime()?.path;');
+    expect(titleGeneration).toContain('let claude_bin = resolve_claude_sdk_runtime()?.execution_path;');
     expect(titleGeneration).not.toContain('find_claude_binary()');
   });
 

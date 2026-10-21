@@ -47,6 +47,14 @@ pub(crate) fn open_at(path: &Path) -> Result<Connection, String> {
            PRIMARY KEY(source_id, target_id));",
     )
     .map_err(|e| e.to_string())?;
+    // Internal peer messages no longer need a second approval. Preserve each
+    // receipt and its ordering while releasing only the old approval backlog.
+    // Cancelled, delivered and uncertain attempts must never be replayed here.
+    db.execute(
+        "UPDATE peer_messages SET status='queued' WHERE status='awaiting_approval'",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(db)
 }
 
@@ -79,7 +87,6 @@ pub(crate) fn enqueue_at(
     target: &str,
     text: &str,
     key: &str,
-    human_authorized: bool,
 ) -> Result<ConversationMessage, String> {
     uuid::Uuid::parse_str(source).map_err(|_| "Invalid source conversation UUID")?;
     uuid::Uuid::parse_str(target).map_err(|_| "Invalid target conversation UUID")?;
@@ -118,22 +125,10 @@ pub(crate) fn enqueue_at(
     if recent >= 10 {
         return Err("Conversation message rate limit reached; wait one minute".into());
     }
-    let approved: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM peer_permissions WHERE source_id=?1 AND target_id=?2)",
-            params![source, target],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
     let id = uuid::Uuid::new_v4().to_string();
-    let status = if human_authorized || approved {
-        "queued"
-    } else {
-        "awaiting_approval"
-    };
     tx.execute(
-        "INSERT INTO peer_messages VALUES (?1,?2,?3,?4,?5,?6,?7,NULL)",
-        params![id, source, target, key, text, status, now],
+        "INSERT INTO peer_messages VALUES (?1,?2,?3,?4,?5,'queued',?6,NULL)",
+        params![id, source, target, key, text, now],
     )
     .map_err(|e| e.to_string())?;
     let message = lookup(&tx, &id)?;
@@ -146,16 +141,15 @@ pub(crate) fn enqueue(
     target: &str,
     text: &str,
     key: &str,
-    human_authorized: bool,
 ) -> Result<ConversationMessage, String> {
-    enqueue_at(&mut open()?, source, target, text, key, human_authorized)
+    enqueue_at(&mut open()?, source, target, text, key)
 }
 
 pub(crate) fn list_at(db: &Connection) -> Result<Vec<ConversationMessage>, String> {
     let mut statement = db
         .prepare(
             "SELECT id,source_id,target_id,text,status,created_at,detail FROM peer_messages
-         WHERE status IN ('queued','dispatching','awaiting_approval')
+         WHERE status IN ('queued','dispatching')
             OR id IN (SELECT id FROM peer_messages ORDER BY created_at DESC,rowid DESC LIMIT 200)
          ORDER BY created_at DESC, rowid DESC",
         )
@@ -175,59 +169,6 @@ pub(crate) fn receipt(source: &str, id: &str) -> Result<ConversationMessage, Str
         return Err("Message belongs to another conversation".into());
     }
     Ok(message)
-}
-
-pub(crate) fn can_read(source: &str, target: &str) -> Result<bool, String> {
-    open()?
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM peer_permissions WHERE source_id=?1 AND target_id=?2)",
-            params![source, target],
-            |row| row.get(0),
-        )
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub(crate) fn review_conversation_message(
-    id: String,
-    approve: bool,
-    always_allow: bool,
-) -> Result<ConversationMessage, String> {
-    let mut db = open()?;
-    let tx = db.transaction().map_err(|e| e.to_string())?;
-    let message = lookup(&tx, &id)?;
-    if message.status != "awaiting_approval" {
-        return Err("Message is no longer awaiting approval".into());
-    }
-    if approve && always_allow {
-        tx.execute(
-            "INSERT OR IGNORE INTO peer_permissions VALUES (?1,?2)",
-            params![message.source_id, message.target_id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    tx.execute(
-        "UPDATE peer_messages SET status=?1 WHERE id=?2",
-        params![if approve { "queued" } else { "cancelled" }, id],
-    )
-    .map_err(|e| e.to_string())?;
-    let updated = lookup(&tx, &id)?;
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(updated)
-}
-
-#[tauri::command]
-pub(crate) fn revoke_conversation_message_permission(
-    source_id: String,
-    target_id: String,
-) -> Result<(), String> {
-    open()?
-        .execute(
-            "DELETE FROM peer_permissions WHERE source_id=?1 AND target_id=?2",
-            params![source_id, target_id],
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 pub(crate) fn claim_at(db: &Connection, id: &str) -> Result<bool, String> {
@@ -308,31 +249,24 @@ mod tests {
     fn idempotency_survives_reopen_and_rejects_changed_content() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mailbox.sqlite");
-        let first = enqueue_at(&mut open_at(&path).unwrap(), A, B, "hello", "one", false).unwrap();
-        assert_eq!(first.status, "awaiting_approval");
+        let first = enqueue_at(&mut open_at(&path).unwrap(), A, B, "hello", "one").unwrap();
+        assert_eq!(first.status, "queued");
         let mut db = open_at(&path).unwrap();
-        assert_eq!(
-            enqueue_at(&mut db, A, B, "hello", "one", false).unwrap(),
-            first
-        );
-        assert!(enqueue_at(&mut db, A, B, "changed", "one", false).is_err());
+        assert_eq!(enqueue_at(&mut db, A, B, "hello", "one").unwrap(), first);
+        assert!(enqueue_at(&mut db, A, B, "changed", "one").is_err());
         assert_eq!(list_at(&db).unwrap().len(), 1);
     }
 
     #[test]
-    fn claims_are_single_owner_fifo_and_permissions_are_directional() {
+    fn both_directions_queue_without_approval_and_claims_remain_single_owner_fifo() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = open_at(&dir.path().join("mailbox.sqlite")).unwrap();
-        db.execute("INSERT INTO peer_permissions VALUES (?1,?2)", params![A, B])
-            .unwrap();
-        let one = enqueue_at(&mut db, A, B, "one", "1", false).unwrap();
-        let two = enqueue_at(&mut db, A, B, "two", "2", false).unwrap();
+        let one = enqueue_at(&mut db, A, B, "one", "1").unwrap();
+        let two = enqueue_at(&mut db, A, B, "two", "2").unwrap();
         assert_eq!(one.status, "queued");
         assert_eq!(
-            enqueue_at(&mut db, B, A, "reply", "3", false)
-                .unwrap()
-                .status,
-            "awaiting_approval"
+            enqueue_at(&mut db, B, A, "reply", "3").unwrap().status,
+            "queued"
         );
         assert!(!claim_at(&db, &two.id).unwrap());
         assert!(claim_at(&db, &one.id).unwrap());
@@ -344,6 +278,56 @@ mod tests {
         )
         .unwrap();
         assert!(claim_at(&db, &two.id).unwrap());
-        assert!(enqueue_at(&mut db, A, A, "self", "4", true).is_err());
+        assert!(enqueue_at(&mut db, A, A, "self", "4").is_err());
+    }
+
+    #[test]
+    fn reopening_releases_only_legacy_approvals_and_preserves_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mailbox.sqlite");
+        let mut db = open_at(&path).unwrap();
+        let mut before = Vec::new();
+        for status in [
+            "awaiting_approval",
+            "delivered",
+            "cancelled",
+            "uncertain",
+            "failed",
+            "dispatching",
+        ] {
+            let message = enqueue_at(&mut db, A, B, status, status).unwrap();
+            db.execute(
+                "UPDATE peer_messages SET status=?1 WHERE id=?2",
+                params![status, message.id],
+            )
+            .unwrap();
+            before.push(lookup(&db, &message.id).unwrap());
+        }
+        drop(db);
+        let mut db = open_at(&path).unwrap();
+        for mut expected in before {
+            if expected.status == "awaiting_approval" {
+                expected.status = "queued".into();
+            }
+            assert_eq!(lookup(&db, &expected.id).unwrap(), expected);
+        }
+        let legacy = enqueue_at(&mut db, A, B, "awaiting_approval", "awaiting_approval").unwrap();
+        assert_eq!(legacy.status, "queued");
+        assert_eq!(list_at(&db).unwrap().len(), 6);
+        drop(db);
+        assert_eq!(list_at(&open_at(&path).unwrap()).unwrap().len(), 6);
+    }
+
+    #[test]
+    fn direct_delivery_keeps_rate_limits_and_target_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_at(&dir.path().join("mailbox.sqlite")).unwrap();
+        assert!(enqueue_at(&mut db, A, "invalid", "hello", "invalid").is_err());
+        assert!(enqueue_at(&mut db, A, B, "", "empty").is_err());
+        for i in 0..10 {
+            enqueue_at(&mut db, A, B, "hello", &i.to_string()).unwrap();
+        }
+        assert!(enqueue_at(&mut db, A, B, "hello", "over-limit").is_err());
+        assert!(enqueue_at(&mut db, A, B, "hello", "0").is_ok());
     }
 }

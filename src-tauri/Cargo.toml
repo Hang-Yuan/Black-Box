@@ -1,6 +1,6 @@
 [package]
 name = "blackbox"
-version = "0.14.88"
+version = "0.14.92"
 description = "Black Box - A beautiful GUI for Claude Code"
 authors = ["TinyZ"]
 license = "Apache-2.0"
@@ -45,6 +45,9 @@ rusqlite = { version = "0.32", features = ["backup", "bundled"] }
 toml = "0.8"
 tauri-plugin-mcp = { git = "https://github.com/P3GLEG/tauri-plugin-mcp" }
 tempfile = "3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

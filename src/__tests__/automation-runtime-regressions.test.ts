@@ -226,7 +226,7 @@ describe('automation runtime regressions', () => {
     expect(i18nSource).toContain("'automations.status.needsAttention': '已完成 · 待裁决'");
     expect(i18nSource).toContain("'automations.status.resolved': '已完成 · 已裁决'");
     expect(automationBackendSource).toContain('attention_completion_failure');
-    expect(automationBackendSource).toContain('required completion receipt existed');
+    expect(automationBackendSource).toContain('required completion receipt is missing or stale');
   });
 
   it('keeps recent-run status, unread state, and timestamp in aligned non-wrapping slots', () => {
@@ -274,8 +274,8 @@ describe('automation runtime regressions', () => {
     expect(automationBackendSource).toContain('automation_completion_recovery_prompt');
     expect(automationBackendSource).toContain('automation_needs_completion_recovery');
     expect(automationBackendSource).toContain('AUTOMATION_COMPLETION_RECOVERY_LIMIT: usize = 3');
-    expect(automationBackendSource).toContain('for attempt in 1..=AUTOMATION_COMPLETION_RECOVERY_LIMIT');
-    expect(automationBackendSource).toContain('recover_automation_completion(');
+    expect(automationBackendSource).toContain('completion_repairs >= AUTOMATION_COMPLETION_RECOVERY_LIMIT');
+    expect(automationBackendSource).toContain('execute_automation_session(');
     expect(automationBackendSource).toContain('"--resume".to_string()');
     expect(automationBackendSource).toContain('::automation-failed{');
     expect(automationBackendSource).toContain('automation_reported_failure');
@@ -433,8 +433,8 @@ describe('automation runtime regressions', () => {
     expect(automationBackendSource).toContain('isolate_automation_process_group');
     expect(automationBackendSource).toContain('collect_automation_pipe');
     expect(automationBackendSource).toContain('taskkill');
-    expect(automationBackendSource).toContain('recover_automation_stall');
-    expect(automationBackendSource).toContain('Automation produced no stream activity');
+    expect(automationBackendSource).toContain('control.stall_recoveries < AUTOMATION_STALL_RECOVERY_LIMIT');
+    expect(automationBackendSource).toContain('Automation produced no work or summary-output progress');
     expect(automationBackendSource).toContain('Resume the SAME durable session');
     expect(automationBackendSource).toContain('do not blindly relaunch the same stalled Agent call');
   });

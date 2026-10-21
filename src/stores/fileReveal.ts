@@ -221,6 +221,10 @@ export function parseFileReference(
     || hadTrailingSlash;
   const extension = value.split(/[/\\]/).pop()?.split('.').pop()?.toLowerCase() ?? '';
   const knownExtension = KNOWN_FILE_EXTENSIONS.has(extension);
+  // A prose format label such as `.pdf` is not a filename. Keep real dotfiles
+  // (e.g. .env), and explicit paths/links, available.
+  if (!options.explicit && !pathLike && /^\.[a-z0-9]+$/i.test(value)
+    && knownExtension && extension !== 'env') return null;
   const looksLikeHost = /^[^/\s]+\.[a-z]{2,}(?:[/?]|$)/i.test(value);
   if (!pathLike && !knownExtension && !(options.explicit && !looksLikeHost)) return null;
 

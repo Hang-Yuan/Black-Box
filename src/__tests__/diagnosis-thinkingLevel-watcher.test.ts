@@ -1,16 +1,9 @@
 /**
  * Diagnosis: P1 #12 — thinkingLevel runtime change has no effect.
  *
- * settingsStore has a subscribe watcher that sends set_permission_mode
- * to the CLI when sessionMode changes. But there is NO equivalent watcher
- * for thinkingLevel or selectedModel. This means:
- *
- * - User changes thinking level in UI → settingsStore updates
- * - Next follow-up message uses sendStdin (no new process)
- * - CLI process still has the OLD CLAUDE_CODE_EFFORT_LEVEL env var
- * - thinkingLevel change is silently ignored
- *
- * This test verifies the watcher gap by scanning settingsStore source.
+ * Permission selections apply through the control protocol. Model and effort
+ * changes take effect through the next-turn spawn configuration, without
+ * interrupting a running turn.
  */
 import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -21,42 +14,33 @@ const settingsSource = readFileSync(
   'utf-8',
 );
 
-// Extract the subscribe watcher section (after the store definition)
-function extractSubscribeSection(src: string): string {
-  const idx = src.indexOf('useSettingsStore.subscribe');
-  if (idx === -1) return '';
-  return src.slice(idx);
-}
+const runtimeSection = settingsSource.split('// --- Runtime mode switching via SDK control protocol ---')[1];
+const inputSource = readFileSync(resolve(__dirname, '../components/chat/InputBar.tsx'), 'utf-8');
 
-const watcherSection = extractSubscribeSection(settingsSource);
-
-describe('P1 #12: thinkingLevel runtime watcher gap', () => {
-  it('settingsStore has a subscribe watcher', () => {
-    expect(watcherSection.length).toBeGreaterThan(50);
+describe('runtime settings application', () => {
+  it('has an explicit permission control path', () => {
+    expect(runtimeSection).toContain('export function syncSessionModeToCLI');
   });
 
-  it('watcher checks sessionMode changes', () => {
-    expect(watcherSection).toContain('sessionMode');
-    expect(watcherSection).toContain('prevState.sessionMode');
+  it('applies explicit selections even when the saved mode is unchanged', () => {
+    const setter = settingsSource.split('setSessionMode: (mode) => {')[1].split('setLocale:')[0];
+    expect(setter).toContain('syncSessionModeToCLI(mode)');
+    expect(setter).not.toContain('if (old !== mode) void syncSessionModeToCLI');
   });
 
-  it('watcher calls setPermissionMode for sessionMode changes', () => {
-    expect(watcherSection).toContain('setPermissionMode');
+  it('uses the control protocol without terminating the process', () => {
+    expect(runtimeSection).toContain('bridge.setPermissionMode(stdinId, cliMode)');
+    expect(runtimeSection).not.toContain('killSession');
   });
 
-  it('BUG: watcher does NOT check thinkingLevel changes', () => {
-    // If a thinkingLevel watcher existed, the subscribe section would
-    // contain 'thinkingLevel' in a comparison with prevState
-    const hasThinkingWatch = /state\.thinkingLevel\s*!==\s*prevState\.thinkingLevel|thinkingLevel.*prevState/
-      .test(watcherSection);
-    expect(hasThinkingWatch).toBe(false); // BUG: no watcher
+  it('resolves effort through next-turn spawn configuration', () => {
+    expect(inputSource).toContain('thinking_level: spawnConfig.thinkingLevel');
+    expect(inputSource).toContain('spawnConfigHash');
   });
 
-  it('BUG: watcher does NOT check selectedModel changes', () => {
-    // If a model watcher existed, it would contain 'selectedModel' comparison
-    const hasModelWatch = /state\.selectedModel\s*!==\s*prevState\.selectedModel|selectedModel.*prevState/
-      .test(watcherSection);
-    expect(hasModelWatch).toBe(false); // BUG: no watcher
+  it('resolves model changes through next-turn spawn configuration', () => {
+    expect(inputSource).toContain('model: spawnConfig.model');
+    expect(inputSource).toContain('spawnConfigHash');
   });
 
   it('bridge.setModel exists but is never called from a watcher', () => {

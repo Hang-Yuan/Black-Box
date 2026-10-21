@@ -39,6 +39,7 @@ pub enum PathCapability {
 pub struct PathAccessManager {
     fixed_roots: Arc<Mutex<Vec<PathBuf>>>,
     session_grants: Arc<Mutex<HashMap<String, HashSet<PathBuf>>>>,
+    read_grants: Arc<Mutex<HashMap<String, HashSet<PathBuf>>>>,
 }
 
 impl PathAccessManager {
@@ -61,6 +62,7 @@ impl PathAccessManager {
         Self {
             fixed_roots: Arc::new(Mutex::new(roots)),
             session_grants: Arc::new(Mutex::new(HashMap::new())),
+            read_grants: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -70,6 +72,7 @@ impl PathAccessManager {
         Self {
             fixed_roots: Arc::new(Mutex::new(Vec::new())),
             session_grants: Arc::new(Mutex::new(HashMap::new())),
+            read_grants: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -95,6 +98,15 @@ impl PathAccessManager {
     pub async fn clear_grants(&self, tab_id: &str) {
         let mut grants = self.session_grants.lock().await;
         grants.remove(tab_id);
+        self.read_grants.lock().await.remove(tab_id);
+    }
+
+    /// A deliberate file-link click permits previewing that target, without
+    /// granting the write/delete access associated with a file picker grant.
+    pub async fn add_read_grant(&self, tab_id: &str, path: &Path) {
+        self.read_grants.lock().await
+            .entry(tab_id.to_string()).or_default()
+            .insert(canonicalize_best_effort(path));
     }
 
     /// Check whether `path` is allowed. Returns the canonical path on success.
@@ -105,7 +117,7 @@ impl PathAccessManager {
         &self,
         path: &Path,
         tab_id: Option<&str>,
-        _cap: PathCapability,
+        cap: PathCapability,
     ) -> Result<PathBuf, String> {
         let canonical = canonicalize_best_effort(path);
 
@@ -129,6 +141,16 @@ impl PathAccessManager {
                     return Ok(canonical);
                 }
             }
+        }
+
+        drop(grants);
+        if cap == PathCapability::Read {
+            let grants = self.read_grants.lock().await;
+            let permitted = grants.iter().any(|(id, paths)| {
+                tab_id.is_none_or(|tid| tid == id)
+                    && paths.iter().any(|p| path_starts_with(&canonical, p))
+            });
+            if permitted { return Ok(canonical); }
         }
 
         Err(format!(

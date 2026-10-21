@@ -46,6 +46,17 @@ fn official_layout(program: &str, home: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((launcher, actual))
 }
 
+/// Snapshot the immutable executable before probing or spawning it. Existing
+/// processes (including children launched from their executable path) keep this
+/// version when the public launcher is switched to a newer release.
+pub fn execution_path(program: &str) -> Option<PathBuf> {
+    official_layout(program, &dirs::home_dir()?).map(|(_, actual)| actual)
+}
+
+pub fn supports_live_update(program: &str) -> bool {
+    execution_path(program).is_some()
+}
+
 fn valid_version(version: &str) -> bool {
     version.split('.').count() == 3
         && version
@@ -230,6 +241,9 @@ fn activate(
     previous: &Path,
     version: &str,
 ) -> Result<(), String> {
+    if !valid_version(version) {
+        return Err("Invalid native release version".to_string());
+    }
     if launcher.canonicalize().ok().as_deref() != Some(previous) {
         return Err(
             "Claude launcher changed during download; the verified candidate was not activated"
@@ -240,12 +254,23 @@ fn activate(
         .parent()
         .ok_or("Invalid native versions directory")?;
     let target = versions.join(version);
-    fs::rename(candidate, &target)
-        .map_err(|error| format!("Cannot install verified native release: {error}"))?;
+    // Version files are immutable: an older process may still execute children
+    // from any of them. link() publishes without clobbering an existing file,
+    // including a concurrent install or a same-version repair attempt.
+    match fs::hard_link(candidate, &target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if target.is_symlink() || sha256_file(&target)? != sha256_file(candidate)? {
+                return Err("Native version already exists with different contents; existing runtime preserved".to_string());
+            }
+        }
+        Err(error) => return Err(format!("Cannot install verified native release: {error}")),
+    }
     let next = launcher.with_file_name(format!(".claude.{}.next", uuid::Uuid::new_v4()));
     symlink(&target, &next).map_err(|error| format!("Cannot prepare Claude launcher: {error}"))?;
     fs::rename(&next, launcher)
         .map_err(|error| format!("Cannot activate Claude launcher: {error}"))?;
+    let _ = fs::remove_file(candidate);
     Ok(())
 }
 

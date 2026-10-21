@@ -33,6 +33,7 @@ import {
 } from '../stores/settingsStore';
 import { clearSessionPermissionGrants } from './session-permission-grants';
 import { recordSessionStderr } from './runtime-diagnostics';
+import { rememberConversationSessionMode } from './conversation-runtime-preferences';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -605,6 +606,7 @@ export async function spawnSession(params: SpawnParams): Promise<SpawnResult> {
       snapshotProviderId: configSnapshot.providerId,
       envFingerprint: undefined, // Will be set by caller if needed
     });
+    void rememberConversationSessionMode(tabId, sessionModeSnapshot);
 
     // STEP 5: Track session if CLI returned a real UUID
     if (session.cli_session_id) {
@@ -839,6 +841,7 @@ export function handleProcessExitFinalize(stdinId: string, isTimeout = false): v
       emptyTerminalRecoveryAfterCompact: undefined,
       preflightPrompt: undefined,
       recoveryPhase: undefined,
+      compaction: undefined,
       interruptedAssistantText,
     });
 

@@ -142,12 +142,12 @@ function ContextMenu({ menu, onClose, callbacks }: {
     {
       label: t('files.revealInFinder'),
       icon: <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M2 4h4l2 2h6v7H2V4z" /></svg>,
-      action: () => { bridge.revealInFinder(menu.path); onClose(); },
+      action: () => { bridge.revealInFinder(menu.path).catch((error) => showToast(String(error), 'error')); onClose(); },
     },
     {
       label: t('files.openDefault'),
       icon: <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M12 9v4H4V5h4" /><path d="M8 8l6-6M10 2h4v4" /></svg>,
-      action: () => { bridge.openWithDefaultApp(menu.path); onClose(); },
+      action: () => { bridge.openWithDefaultApp(menu.path).catch((error) => showToast(String(error), 'error')); onClose(); },
     },
     ...(isMac() ? [
       {

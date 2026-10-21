@@ -452,7 +452,7 @@ pub async fn generate_conversation_handoff(
     }
     let runtime = crate::resolve_claude_sdk_runtime()?;
     // Require the helper isolation flags instead of falling back to an ordinary agent.
-    let mut help = Command::new(&runtime.path);
+    let mut help = Command::new(&runtime.execution_path);
     crate::client_runtime::apply_to_tokio_command(&mut help)?;
     help.arg("--help");
     let help = run_child(help, cancel.clone(), Duration::from_secs(10)).await?;
@@ -495,7 +495,7 @@ pub async fn generate_conversation_handoff(
     let mut repair: Option<String> = None;
     let mut generation_input_tokens = 0_u64;
     for attempt in 1..=2 {
-        let mut command = Command::new(&runtime.path);
+        let mut command = Command::new(&runtime.execution_path);
         crate::client_runtime::apply_to_tokio_command(&mut command)?;
         crate::env_manager::apply_to_command(&mut command, &config);
         let mut args = summary_args(&source_id, &model, &locale);

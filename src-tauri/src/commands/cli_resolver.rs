@@ -79,6 +79,9 @@ pub struct CliSdkCapabilities {
 pub struct SdkRuntime {
     /// Exact launcher path chosen by the user (or by ordered discovery).
     pub path: String,
+    /// Executable snapshot for this launch; versioned native launchers resolve
+    /// before probing so an update cannot mix a probe and a different binary.
+    pub execution_path: String,
     /// Canonical identity used for active/delete comparisons across symlinks.
     pub canonical_path: String,
     pub version: String,
@@ -508,7 +511,14 @@ pub fn is_expected_update_successor(previous: &Path, candidate: &Path) -> bool {
 pub fn probe_sdk_runtime(path: &Path) -> Result<SdkRuntime, String> {
     validate_cli_binary_path(path)?;
 
-    let version_output = cli_cmd_with_timeout(path, &["--version"], 5);
+    #[cfg(target_os = "macos")]
+    let execution_path = crate::cli_resumable_update::execution_path(&path.to_string_lossy())
+        .unwrap_or_else(|| path.to_path_buf());
+    #[cfg(not(target_os = "macos"))]
+    let execution_path = path.to_path_buf();
+    let probe_path = execution_path.as_path();
+
+    let version_output = cli_cmd_with_timeout(probe_path, &["--version"], 5);
     let version = extract_semver_token(&version_output).ok_or_else(|| {
         format!(
             "Claude CLI at '{}' did not return a valid version within 5 seconds",
@@ -516,12 +526,12 @@ pub fn probe_sdk_runtime(path: &Path) -> Result<SdkRuntime, String> {
         )
     })?;
 
-    let help = cli_cmd_with_timeout(path, &["--help"], 5);
+    let help = cli_cmd_with_timeout(probe_path, &["--help"], 5);
     // `--permission-prompt-tool` is intentionally hidden from current Claude
     // Code help output. Probe its argument parser without starting a model turn
     // by combining the flag with `--version`.
     let permission_probe =
-        cli_cmd_with_timeout(path, &["--permission-prompt-tool", "stdio", "--version"], 5);
+        cli_cmd_with_timeout(probe_path, &["--permission-prompt-tool", "stdio", "--version"], 5);
     let capabilities = CliSdkCapabilities {
         stream_json: help.contains("--input-format") && help.contains("--output-format"),
         permission_prompt_stdio: extract_semver_token(&permission_probe).as_deref()
@@ -540,7 +550,8 @@ pub fn probe_sdk_runtime(path: &Path) -> Result<SdkRuntime, String> {
 
     Ok(SdkRuntime {
         path: path.to_string_lossy().to_string(),
-        canonical_path: canonical_cli_path(path).to_string_lossy().to_string(),
+        canonical_path: canonical_cli_path(probe_path).to_string_lossy().to_string(),
+        execution_path: execution_path.to_string_lossy().to_string(),
         version,
         source: classify_path(&path.to_string_lossy()),
         capabilities,

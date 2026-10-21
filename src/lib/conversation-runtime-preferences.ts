@@ -1,9 +1,13 @@
 import { bridge, type ConversationRuntimePreference } from './tauri-bridge';
 import { hasUsableProviderCredential, useProviderStore } from '../stores/providerStore';
 import { useSessionStore } from '../stores/sessionStore';
+import { useChatStore } from '../stores/chatStore';
 import {
   isModelTier,
+  isSessionMode,
   normalizeModelTier,
+  setSessionModeLocal,
+  type SessionMode,
   useSettingsStore,
 } from '../stores/settingsStore';
 
@@ -45,6 +49,7 @@ function normalizePreference(
       ? normalizeModelTier(value.auxiliaryModel)
       : (useProviderStore.getState().defaultAuxiliaryModel ?? 'sonnet'),
     customModelId,
+    ...(isSessionMode(value.sessionMode) ? { sessionMode: value.sessionMode } : {}),
   };
 }
 
@@ -70,6 +75,7 @@ function captureCurrentPreference(): ConversationRuntimePreference {
     selectedModel: normalizeModelTier(settings.selectedModel),
     auxiliaryModel: normalizeModelTier(settings.auxiliaryModel),
     customModelId: providerId ? null : settings.customModelId?.trim() || null,
+    sessionMode: settings.sessionMode,
   };
 }
 
@@ -80,6 +86,7 @@ function captureNewConversationPreference(): ConversationRuntimePreference {
     selectedModel: providerState.defaultMainModel ?? 'sonnet',
     auxiliaryModel: providerState.defaultAuxiliaryModel ?? 'sonnet',
     customModelId: null,
+    sessionMode: useSettingsStore.getState().sessionMode,
   };
 }
 
@@ -97,6 +104,7 @@ function configuredDefaultPreference(): ConversationRuntimePreference | null {
     selectedModel: providerState.defaultMainModel,
     auxiliaryModel: providerState.defaultAuxiliaryModel,
     customModelId: null,
+    sessionMode: useSettingsStore.getState().sessionMode,
   };
 }
 
@@ -213,6 +221,28 @@ async function persistPreferences(): Promise<void> {
   await bridge.saveConversationRuntimePreferences(durable);
 }
 
+/** Wait for choices already queued by the UI before waking a background conversation. */
+export async function getConversationRuntimePreference(
+  sessionId: string,
+): Promise<ConversationRuntimePreference | undefined> {
+  await mutationQueue;
+  await ensureLoaded();
+  return preferences[sessionId] ? { ...preferences[sessionId] } : undefined;
+}
+
+/** Update only the permission choice; a background spawn must not copy the visible API/model. */
+export function rememberConversationSessionMode(sessionId: string, mode: SessionMode): Promise<void> {
+  mutationQueue = mutationQueue.then(async () => {
+    await ensureLoaded();
+    const existing = preferences[sessionId];
+    if (!existing) return; // The route owner seeds a complete preference separately.
+    if (existing.sessionMode === mode) return;
+    preferences[sessionId] = { ...existing, sessionMode: mode };
+    if (isDurableSessionId(sessionId)) await persistPreferences();
+  }).catch((error) => console.error('[conversation-runtime] mode save failed:', error));
+  return mutationQueue;
+}
+
 /**
  * Record the active conversation's exact provider/key route and main model.
  * Store subscriptions call this synchronously with an already-captured thread
@@ -299,7 +329,7 @@ export async function restoreConversationRuntimePreference(
       configuredDefault?.providerId
       && providerHasStoredCredential(configuredDefault.providerId)
     ) {
-      preference = configuredDefault;
+      preference = { ...configuredDefault, sessionMode: preference.sessionMode ?? configuredDefault.sessionMode };
       preferences[sessionId] = preference;
       if (isDurableSessionId(sessionId)) {
         try {
@@ -318,6 +348,13 @@ export async function restoreConversationRuntimePreference(
     useSettingsStore.getState().setAuxiliaryModel(preference.auxiliaryModel);
     useSettingsStore.getState().setCustomModelId(
       preference.providerId ? null : preference.customModelId,
+    );
+    const meta = useChatStore.getState().getTab(sessionId)?.sessionMeta;
+    // Focusing a running tab only restores its controls. It must never send a
+    // mode-change request to that process (or to the previously selected tab).
+    setSessionModeLocal(
+      (meta?.stdinId ? meta.snapshotMode : undefined)
+        ?? preference.sessionMode ?? useSettingsStore.getState().sessionMode,
     );
   } finally {
     restoringDepth -= 1;
@@ -390,6 +427,7 @@ export function initializeConversationRuntimePreferences(): void {
         useSettingsStore.getState().setSelectedModel(preference.selectedModel);
         useSettingsStore.getState().setAuxiliaryModel(preference.auxiliaryModel);
         useSettingsStore.getState().setCustomModelId(preference.customModelId);
+        if (preference.sessionMode) setSessionModeLocal(preference.sessionMode);
       } finally {
         restoringDepth -= 1;
       }
@@ -404,6 +442,7 @@ export function initializeConversationRuntimePreferences(): void {
       state.selectedModel === previous.selectedModel
       && state.auxiliaryModel === previous.auxiliaryModel
       && state.customModelId === previous.customModelId
+      && state.sessionMode === previous.sessionMode
     ) return;
     const sessionId = useSessionStore.getState().selectedSessionId;
     void rememberConversationRuntimePreference(sessionId, captureCurrentPreference());

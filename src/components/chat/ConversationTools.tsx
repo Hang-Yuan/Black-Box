@@ -24,7 +24,7 @@ export function ConversationTools() {
   const [access, setAccess] = useState(OFF);
   const [connection, setConnection] = useState('');
   const durable = Boolean(id && /^[0-9a-f-]{36}$/i.test(id));
-  const pending = messages.filter((m) => m.status === 'awaiting_approval').length;
+  const pending = messages.filter((m) => m.status === 'queued' || m.status === 'dispatching').length;
   const label = (sessionId: string) => names[sessionId]
     || sessions.find((s) => s.id === sessionId)?.preview || sessionId;
   const run = async (action: () => Promise<unknown>) => {
@@ -57,10 +57,10 @@ export function ConversationTools() {
     if (useSessionStore.getState().selectedSessionId === captured) setAccess(value);
   };
   const statuses: Record<string, string> = zh ? {
-    awaiting_approval: '待授权', queued: '排队中', dispatching: '投递中',
+    queued: '排队中', dispatching: '投递中',
     delivered: '已投递', failed: '未投递', uncertain: '结果待核实', cancelled: '已拒绝',
   } : {
-    awaiting_approval: 'Approval needed', queued: 'Queued', dispatching: 'Delivering',
+    queued: 'Queued', dispatching: 'Delivering',
     delivered: 'Delivered', failed: 'Not delivered', uncertain: 'Check outcome', cancelled: 'Rejected',
   };
   const button = 'rounded-md px-2 py-1 text-xs hover:bg-bg-tertiary disabled:opacity-40';
@@ -69,7 +69,7 @@ export function ConversationTools() {
       <button data-testid="conversation-messages-toggle" aria-expanded={panel === 'messages'}
         className={button + ' text-text-secondary'} onClick={() => toggle('messages')}
         title={zh ? '会话互发消息' : 'Conversation messages'}>
-        <span aria-hidden>↗</span>{pending > 0 && <span className="ml-1 text-amber-500">{pending}</span>}
+        <span aria-hidden>↗</span>{pending > 0 && <span className="ml-1 text-text-secondary">{pending}</span>}
       </button>
       <button data-testid="computer-use-toggle" aria-expanded={panel === 'computer'}
         className={button + (access.browser || access.desktop ? ' text-accent' : ' text-text-secondary')}
@@ -90,8 +90,8 @@ export function ConversationTools() {
           {(error || storeError) && <p role="alert" className="text-red-500 break-words">{error || storeError}</p>}
           {panel === 'messages' ? <>
             <p className="text-text-tertiary leading-5">{zh
-              ? '消息会排队送入目标会话，保留来源。已投递表示输入已交给对方；任务是否完成需查看回复。'
-              : 'Messages keep their source and wait until the target is idle. Delivered means its input was accepted, not that the work finished.'}</p>
+              ? '内部会话消息直接排队，目标空闲时自动接收，无需再次确认。已投递表示输入已交给对方；任务是否完成需查看回复。'
+              : 'Internal messages queue directly and arrive when the target is idle, without another confirmation. Delivered means its input was accepted, not that the work finished.'}</p>
             {!durable && <p>{zh ? '先开始当前对话，再向其他会话发送。' : 'Start this conversation before sending.'}</p>}
             <select aria-label={zh ? '目标会话' : 'Target conversation'} value={target}
               onChange={(e) => setTarget(e.target.value)} className="w-full rounded border border-border-subtle bg-bg-secondary p-2">
@@ -114,19 +114,6 @@ export function ConversationTools() {
               </div>
               <p className="whitespace-pre-wrap break-words max-h-32 overflow-y-auto">{message.text}</p>
               {message.detail && <p className="text-amber-500 break-words">{message.detail}</p>}
-              {message.status === 'awaiting_approval' && <div className="flex flex-wrap gap-1">
-                <button disabled={busy} className={button + ' text-accent'}
-                  onClick={() => void run(() => bridge.reviewConversationMessage(message.id, true))}>{zh ? '允许本次' : 'Allow once'}</button>
-                <button disabled={busy} className={button}
-                  title={zh ? '允许来源会话继续发消息并读取目标近期正文' : 'Allow this source to send and read recent target messages'}
-                  onClick={() => void run(() => bridge.reviewConversationMessage(message.id, true, true))}>
-                  {zh ? '允许此方向的消息与读取' : 'Allow this link: send and read'}</button>
-                <button disabled={busy} className={button}
-                  onClick={() => void run(() => bridge.reviewConversationMessage(message.id, false))}>{zh ? '拒绝' : 'Reject'}</button>
-              </div>}
-              {message.status === 'delivered' && <button disabled={busy} className={button + ' text-text-tertiary'}
-                onClick={() => void run(() => bridge.revokeConversationMessagePermission(message.sourceId, message.targetId))}>
-                {zh ? '撤销此方向的持续授权' : 'Revoke this link'}</button>}
               <button className={button + ' text-accent'} onClick={() => {
                 useSessionStore.getState().setSelectedSession(message.targetId); setPanel(null);
               }}>{zh ? '打开目标会话' : 'Open target'}</button>

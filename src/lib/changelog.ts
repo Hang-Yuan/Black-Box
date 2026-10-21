@@ -19,6 +19,78 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.92', date: '2026-10-21',
+    highlights: {
+      zh: [
+        '聊天文件支持右键菜单：预览、默认应用打开、Finder 定位和复制完整路径',
+        '支持桌面文件夹中的文件名引用，并正确处理紧邻文件名后的“同名 PDF”',
+        '点击外部文件可读取预览，打开或读取失败时显示具体原因',
+      ],
+      en: [
+        'Right-click chat files to preview, open externally, reveal in Finder, or copy the resolved path',
+        'Resolve file citations in explicitly named Desktop folders, including adjacent same-name PDF references',
+        'Preview external files on click and surface file access and opener errors',
+      ],
+    },
+  },
+  {
+    version: '0.14.91', date: '2026-10-20',
+    highlights: {
+      zh: [
+        '每个会话保存权限模式，重启后被转发消息唤醒时继续使用自己的选择',
+        '顶部显示运行中会话的实际权限模式，切换模式始终作用于对应会话',
+        '已处理和已失效的审批默认折叠，命令详情仍可展开查看',
+      ],
+      en: [
+        'Conversations retain their permission mode when peer messages wake them after restart',
+        'The header reflects the running conversation’s applied mode; mode changes stay bound to their original conversation',
+        'Handled and expired approvals start collapsed with expandable command details',
+      ],
+    },
+  },
+  {
+    version: '0.14.90', date: '2026-10-20',
+    highlights: {
+      zh: [
+        '跨会话转发默认收起，保留来源和简短预览，可展开阅读全文',
+        '截图原图保持可见，自动裁图统一收进图片细节，支持中文文件名与拖入的图片',
+        '已取消或失效的询问退出输入区，在历史记录中折叠显示；新消息和会话转发可继续发送',
+      ],
+      en: [
+        'Forwarded conversation messages start collapsed with their source and a short preview',
+        'Original images stay visible while generated crops live in an optional detail disclosure, including named and dropped images',
+        'Cancelled and expired requests leave the composer, remain folded in history and no longer block new input or peer delivery',
+      ],
+    },
+  },
+  {
+    version: '0.14.89', date: '2026-10-19',
+    highlights: {
+      zh: [
+        '内部会话互发消息直接排队，无需二次确认；旧待授权消息自动进入队列',
+        '压缩状态显示本阶段耗时和摘要进展，失败保留诊断；压缩心跳不再掩盖排程停滞',
+        '等待回答的提问在记录同步后保留选项；中断与未回答历史分别显示，状态栏显示等待回答',
+        '排程保留本轮原始要求，压缩和恢复后继续按原任务完成',
+        '完成前核对最终答复与要求；漏项会自动补齐，缺少完成凭据时不报成功',
+        '排程取消默认四小时硬超时，持续无进展检测与用户取消保留；240 轮触顶可在原会话有限接续',
+        'macOS 官方 Native CLI 支持在对话与排程运行时更新，下载期间仍可启动对话',
+        '当前进程固定使用原版本，新进程使用新版；保留旧执行文件并拒绝覆盖同版本文件',
+        '重新安装与其他安装渠道继续检查任务状态，避免中断工作',
+      ],
+      en: [
+        'Internal peer messages queue without another approval; legacy pending approvals move into the queue',
+        'Compaction shows phase duration, summary progress and failures; liveness heartbeats no longer conceal scheduled stalls',
+        'Unanswered live questions retain their controls during transcript sync; interrupted history and waiting status stay explicit',
+        'Scheduled runs preserve the original request across compaction and recovery',
+        'Final reports are checked against the request; missing requirements trigger bounded repair and required receipts gate success',
+        'Scheduled runs have no default four-hour cutoff; inactivity checks, cancellation and bounded same-session turn continuation remain active',
+        'macOS official native CLI updates can run alongside conversations, scheduled tasks, and new session launches',
+        'Running processes retain their version while new processes use the update; existing version files are preserved',
+        'Reinstallation and other installation owners still require idle tasks',
+      ],
+    },
+  },
+  {
     version: '0.14.88', date: '2026-10-19',
     highlights: {
       zh: [

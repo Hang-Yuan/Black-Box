@@ -22,6 +22,7 @@ export function sameTranscriptMessage(left: ChatMessage, right: ChatMessage): bo
     && left.responseContext?.taskId === right.responseContext?.taskId
     && left.resolved === right.resolved
     && left.interactionState === right.interactionState
+    && (left.type !== 'question' || JSON.stringify(left.questions) === JSON.stringify(right.questions))
     && left.cwd === right.cwd
     && Boolean(left.isSteer) === Boolean(right.isSteer)
     && left.steerState === right.steerState;

@@ -1,6 +1,6 @@
 import { useState, useRef, useCallback, useEffect, useLayoutEffect } from 'react';
 import { useChatStore, useActiveTab, getActiveTabState, generateMessageId, isSessionBusy, registerLiveComposerSnapshotProvider } from '../../stores/chatStore';
-import { useSettingsStore, MODEL_OPTIONS, mapSessionModeToPermissionMode, setSessionModeLocal, type ThinkingLevel } from '../../stores/settingsStore';
+import { useSettingsStore, MODEL_OPTIONS, mapSessionModeToPermissionMode, setSessionModeLocal, syncSessionModeToCLI, type ThinkingLevel } from '../../stores/settingsStore';
 import { bridge, type UnifiedCommand } from '../../lib/tauri-bridge';
 import { ModelSelector } from './ModelSelector';
 import { FileUploadChips } from './FileUploadChips';
@@ -27,6 +27,7 @@ import { PROVIDER_PRESETS } from '../../lib/provider-presets';
 import { recordSessionStderr } from '../../lib/runtime-diagnostics';
 import { usePlanPanelStore } from './ChatPanel';
 import { buildInterruptedContinuationPrompt } from '../../lib/interrupted-continuation';
+import { isOpenInteraction, latestOpenInteraction } from '../../lib/interaction-state';
 import { PlanReviewCard } from './PlanReviewCard';
 import { PermissionCard } from './PermissionCard';
 import { QuestionCard } from './QuestionCard';
@@ -338,15 +339,8 @@ export function InputBar() {
     return () => window.removeEventListener('blackbox:plan-execute', handler);
   }, [handlePlanApprove]);
 
-  // Floating approval cards — unresolved plan_review / question messages
-  // are rendered above the input instead of inline in the chat flow.
-  const floatingCard = useActiveTab((tab) => {
-    for (let i = tab.messages.length - 1; i >= 0; i--) {
-      const m = tab.messages[i];
-      if ((m.type === 'plan_review' || m.type === 'question' || m.type === 'permission') && !m.resolved) return m;
-    }
-    return null;
-  });
+  // Expired requests remain in history; only open interactions float here.
+  const floatingCard = useActiveTab((tab) => latestOpenInteraction(tab.messages));
 
   const { files, setFiles, isProcessing, addFiles, removeFile, clearFiles } = useFileAttachments();
 
@@ -812,7 +806,7 @@ export function InputBar() {
     // Plan approval shortcut: empty Enter triggers approve & execute flow
     const tabState = getActiveTabState();
     const pendingPlanReview = tabState.messages.find(
-      (m: import('../../stores/chatStore').ChatMessage) => m.type === 'plan_review' && !m.resolved,
+      (m: import('../../stores/chatStore').ChatMessage) => m.type === 'plan_review' && isOpenInteraction(m),
     );
     if (pendingPlanReview && !text && !useCommandStore.getState().activePrefix) {
       const stdinId = tabState.sessionMeta.stdinId;
@@ -950,42 +944,29 @@ export function InputBar() {
       };
       if (modeMap[cmdPart]) {
         const nextMode = modeMap[cmdPart];
-        if (restText) {
-          const previousMode = useSettingsStore.getState().sessionMode;
-          const activeStdinId = getActiveTabState().sessionMeta.stdinId;
-          if (activeStdinId) {
-            // A slash command and its payload are one transaction: apply the
-            // control request before sending the payload, and fail closed if
-            // the live CLI rejects it. Never forward /manual or /auto as text;
-            // stream-json would treat those UI aliases as unknown skills.
-            setSessionModeLocal(nextMode);
-            try {
-              await bridge.setPermissionMode(
-                activeStdinId,
-                mapSessionModeToPermissionMode(nextMode),
-              );
-            } catch (err) {
-              console.error('[BLACKBOX] Slash mode switch failed:', err);
-              setSessionModeLocal(previousMode);
-              setInputSync(rawInput);
-              addMessage(tabId, {
-                id: generateMessageId(),
-                role: 'system',
-                type: 'text',
-                content: t('cmd.modeSwitchFailed'),
-                commandType: 'error',
-                commandData: { mode: nextMode },
-                timestamp: Date.now(),
-              });
-              return;
-            }
-          } else {
-            useSettingsStore.getState().setSessionMode(nextMode);
+        const previousMode = useSettingsStore.getState().sessionMode;
+        setSessionModeLocal(nextMode);
+        try {
+          // Apply the control request before sending any accompanying text.
+          // The same path also reapplies an unchanged saved mode.
+          await syncSessionModeToCLI(nextMode);
+        } catch (err) {
+          console.error('[BLACKBOX] Slash mode switch failed:', err);
+          if (useSessionStore.getState().selectedSessionId === tabId) {
+            setSessionModeLocal(previousMode);
           }
+          setInputSync(rawInput);
+          addMessage(tabId, {
+            id: generateMessageId(), role: 'system', type: 'text',
+            content: t('cmd.modeSwitchFailed'), commandType: 'error',
+            commandData: { mode: nextMode }, timestamp: Date.now(),
+          });
+          return;
+        }
+        if (restText) {
           text = restText;
           submittedUserText = restText;
         } else {
-          useSettingsStore.getState().setSessionMode(nextMode);
           setInputSync('');
           const modeVal = nextMode;
           const modeKey = `cmd.switchedTo${modeVal.charAt(0).toUpperCase() + modeVal.slice(1)}` as any;
@@ -1040,11 +1021,7 @@ export function InputBar() {
     // PlanReview, Permission) is unresolved — the queued text is almost always
     // intended as the answer to the open card, not a follow-up turn. Treat it as
     // such by restoring the input instead of silently queueing.
-    const hasUnresolvedInteraction = currentTabState.messages.some(
-      (m) =>
-        (m.type === 'question' || m.type === 'plan_review' || m.type === 'permission') &&
-        !m.resolved,
-    );
+    const hasUnresolvedInteraction = currentTabState.messages.some(isOpenInteraction);
 
     if (existingStdinId && isSessionBusy(currentStatus)) {
       if (hasUnresolvedInteraction) {
@@ -1065,7 +1042,7 @@ export function InputBar() {
       if (canSteerNow) {
         const savedFiles = [...files];
         const steerAttachments = files.length > 0
-          ? files.map((f) => ({ name: f.name, path: f.path, isImage: f.isImage, preview: f.preview }))
+          ? files.map((f) => ({ name: f.name, path: f.path, isImage: f.isImage, preview: f.preview, detailPaths: f.detailPaths }))
           : undefined;
         const steerMessageId = generateMessageId();
         if (prefix) useCommandStore.getState().clearPrefix();
@@ -1139,7 +1116,7 @@ export function InputBar() {
     // for restoration on failure, reduced snapshot for the user message.
     const savedFiles = [...files];
     const userMsgAttachments = files.length > 0
-      ? files.map((f) => ({ name: f.name, path: f.path, isImage: f.isImage, preview: f.preview }))
+      ? files.map((f) => ({ name: f.name, path: f.path, isImage: f.isImage, preview: f.preview, detailPaths: f.detailPaths }))
       : undefined;
 
     clearFiles();
@@ -1831,9 +1808,7 @@ export function InputBar() {
     if (e.isComposing || e.keyCode === 229) return;
 
     const keyTabState = getActiveTabState();
-    const pendingInteraction = keyTabState.messages.find(
-      (m: import('../../stores/chatStore').ChatMessage) => ['permission', 'question', 'plan_review'].includes(m.type) && !m.resolved,
-    );
+    const pendingInteraction = latestOpenInteraction(keyTabState.messages);
     if (pendingInteraction) {
       const inputText = (keyTabState.inputDraft || '').trim();
       const isEmptyPlanApproval = pendingInteraction.type === 'plan_review' && !inputText;

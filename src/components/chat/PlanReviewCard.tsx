@@ -6,6 +6,7 @@ import { useT } from '../../lib/i18n';
 import { MarkdownRenderer } from '../shared/MarkdownRenderer';
 import { usePlanStore } from '../../stores/planStore';
 import { extractPlanItems } from '../../lib/plan-contract';
+import { isOpenInteraction } from '../../lib/interaction-state';
 
 interface Props {
   message: ChatMessage;
@@ -48,9 +49,11 @@ export function PlanReviewCard({ message, floating }: Props) {
   const t = useT();
   const rawPlanContent = message.planContent || message.content || '';
   const planContent = typeof rawPlanContent === 'string' ? rawPlanContent : JSON.stringify(rawPlanContent);
-  const isResolved = message.resolved;
+  const isResolved = message.resolved && message.interactionState !== 'expired'
+    && message.interactionState !== 'failed';
+  const isClosed = !isOpenInteraction(message);
   // Start expanded when unresolved, collapsed after approval
-  const [expanded, setExpanded] = useState(!isResolved);
+  const [expanded, setExpanded] = useState(!isClosed);
 
   const stepCount = useMemo(() => extractStepCount(planContent), [planContent]);
   const stepPreview = useMemo(() => extractStepPreview(planContent), [planContent]);
@@ -58,7 +61,7 @@ export function PlanReviewCard({ message, floating }: Props) {
   const [approving, setApproving] = useState(false);
 
   const handleApprove = useCallback(async () => {
-    if (isResolved || approving) return;
+    if (isClosed || approving) return;
     setApproving(true);
 
     // Respond to ExitPlanMode control_request if pending (SDK control protocol)
@@ -121,7 +124,7 @@ export function PlanReviewCard({ message, floating }: Props) {
       useChatStore.getState().updateMessage(planTabId, message.id, { resolved: true, interactionState: 'resolved' });
     }
     window.dispatchEvent(new CustomEvent('blackbox:plan-execute'));
-  }, [isResolved, approving, message.id, message.permissionData]);
+  }, [isClosed, approving, message.id, message.permissionData]);
 
   const handleModify = useCallback(() => {
     // TiptapEditor uses [data-chat-input] attribute, with an inner [contenteditable] div
@@ -178,6 +181,9 @@ export function PlanReviewCard({ message, floating }: Props) {
               </span>
             </span>
           )}
+          {isClosed && !isResolved && (
+            <span className="ml-auto text-[11px] text-text-tertiary">{t('msg.requestCancelled')}</span>
+          )}
         </button>
 
         {/* Collapsed step preview (after approval) */}
@@ -211,7 +217,7 @@ export function PlanReviewCard({ message, floating }: Props) {
         )}
 
         {/* Action buttons — only when not resolved */}
-        {!isResolved && (
+        {!isClosed && (
           <div className="flex items-center gap-2 px-3 py-2.5 border-t border-border-subtle/50
             bg-bg-secondary/30">
             <button

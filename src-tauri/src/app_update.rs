@@ -229,7 +229,7 @@ pub async fn install_app_update(
         .map_err(|_| "CLI_MAINTENANCE_BUSY".to_string())?;
     crate::CLI_UPDATE_IN_PROGRESS.store(true, std::sync::atomic::Ordering::SeqCst);
     let _lease = crate::CliUpdateLease {
-        _gate: gate,
+        _gate: crate::CliUpdateGate::Exclusive(gate),
         _flag: crate::CliUpdateFlag,
     };
     let blockers = crate::cli_update_blockers_inner(processes.inner()).await?;

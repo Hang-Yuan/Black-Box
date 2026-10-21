@@ -29,12 +29,14 @@ import { lua } from '@codemirror/legacy-modes/mode/lua';
 import { toml } from '@codemirror/legacy-modes/mode/toml';
 import { dockerFile } from '@codemirror/legacy-modes/mode/dockerfile';
 import { useFileStore } from '../../stores/fileStore';
-import { dirnamePath, slugifyHeading } from '../../stores/fileReveal';
+import { dirnamePath, slugifyHeading, parseFileReference } from '../../stores/fileReveal';
 import { bridge } from '../../lib/tauri-bridge';
 import { MarkdownRenderer } from '../shared/MarkdownRenderer';
 import { FileIcon } from '../shared/FileIcon';
 import { blackboxTheme, blackboxHighlight } from '../../lib/codemirror-theme';
 import { useT } from '../../lib/i18n';
+import { FileReferenceButton } from '../shared/FileReferenceButton';
+import { showToast } from '../shared/Toast';
 
 /* ================================================================
    Helpers
@@ -136,6 +138,7 @@ export function FilePreview() {
   const t = useT();
   const selectedFile = useFileStore((s) => s.selectedFile);
   const fileContent = useFileStore((s) => s.fileContent);
+  const fileLoadError = useFileStore((s) => s.fileLoadError);
   const isLoadingContent = useFileStore((s) => s.isLoadingContent);
   const previewMode = useFileStore((s) => s.previewMode);
   const previewLocation = useFileStore((s) => s.previewLocation);
@@ -325,9 +328,10 @@ export function FilePreview() {
         border-b border-border-subtle bg-bg-secondary/50 flex-shrink-0 relative z-10">
         <div className="flex items-center gap-2 min-w-0 flex-1">
           <FileIcon name={fileName} size={16} className="flex-shrink-0 text-text-muted" />
-          <span className="text-[13px] font-medium text-text-primary truncate">
+          <FileReferenceButton reference={parseFileReference(selectedFile, { explicit: true })!}
+            className="text-[13px] font-medium text-text-primary truncate text-left">
             {fileName}
-          </span>
+          </FileReferenceButton>
           {lineCount > 0 && (
             <span className="text-xs text-text-muted flex-shrink-0">
               {lineCount} {t('files.lineCount')}
@@ -420,6 +424,13 @@ export function FilePreview() {
               {t('files.loading')}
             </div>
           </div>
+        ) : fileLoadError ? (
+          <div role="alert" className="p-5 space-y-3 text-sm text-text-muted">
+            <p>{t('files.errorLoading')}</p>
+            <p className="break-words text-xs">{fileLoadError}</p>
+            <button onClick={() => bridge.openWithDefaultApp(selectedFile).catch((error) => showToast(String(error), 'error'))}
+              className="px-3 py-2 rounded bg-bg-secondary text-accent">{t('files.openDefault')}</button>
+          </div>
         ) : isImage && selectedFile && fileContent ? (
           /* Image preview: use base64 data URL from Rust backend */
           <div className="flex items-center justify-center h-full p-4 overflow-auto">
@@ -440,7 +451,7 @@ export function FilePreview() {
             />
             <div className="flex items-center justify-center py-2 border-t border-border-subtle">
               <button
-                onClick={() => bridge.openWithDefaultApp(selectedFile)}
+                onClick={() => bridge.openWithDefaultApp(selectedFile).catch((error) => showToast(String(error), 'error'))}
                 className="px-3 py-1 rounded-md text-[11px] font-medium
                   text-text-muted hover:text-text-primary hover:bg-bg-tertiary
                   transition-smooth"
@@ -475,7 +486,7 @@ export function FilePreview() {
               <div className="text-xs text-text-muted">{t('files.binaryFile')}</div>
               {selectedFile && (
                 <button
-                  onClick={() => bridge.openWithDefaultApp(selectedFile)}
+                  onClick={() => bridge.openWithDefaultApp(selectedFile).catch((error) => showToast(String(error), 'error'))}
                   className="px-3 py-1.5 text-xs rounded-md bg-bg-secondary
                     text-text-muted hover:bg-bg-tertiary hover:text-text-primary
                     transition-smooth cursor-pointer inline-flex items-center gap-1.5"

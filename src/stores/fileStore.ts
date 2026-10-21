@@ -39,6 +39,7 @@ interface PendingFileNavigation {
 interface FilePreviewSnapshot {
   selectedFile: string;
   fileContent: string | null;
+  fileLoadError?: string | null;
   previewMode: PreviewMode;
   editContent: string | null;
   revealTarget: string | null;
@@ -84,6 +85,7 @@ interface FileState {
   isLoading: boolean;
   selectedFile: string | null;
   fileContent: string | null;
+  fileLoadError?: string | null;
   isLoadingContent: boolean;
   previewMode: PreviewMode;
   previewLocation: FilePreviewLocation | null;
@@ -157,7 +159,15 @@ interface FileState {
   openFileReference: (
     reference: ParsedFileReference | string,
     rootHint?: string,
+    tabId?: string,
   ) => Promise<boolean>;
+  /** Resolve a clicked reference without changing the current preview. */
+  resolveFileReference: (
+    reference: ParsedFileReference | string,
+    rootHint?: string,
+    candidates?: ParsedFileReference[],
+    tabId?: string,
+  ) => Promise<ParsedFileReference | null>;
   // 定位到某路径：展开其所有父目录（文件夹则连自身）并高亮
   revealPath: (path: string) => void;
 }
@@ -166,7 +176,7 @@ export const useFileStore = create<FileState>()((set, get) => ({
   tree: [],
   isLoading: false,
   selectedFile: null,
-  fileContent: null,
+  fileContent: null, fileLoadError: null,
   isLoadingContent: false,
   previewMode: 'preview' as PreviewMode,
   previewLocation: null,
@@ -311,7 +321,7 @@ export const useFileStore = create<FileState>()((set, get) => ({
       : { ...location, requestId: ++_previewLocationRequestId };
 
     // Toggle selection: click again to deselect
-    if (selectedFile === path) {
+    if (selectedFile === path && !get().fileLoadError) {
       if (location !== undefined) {
         set({
           previewMode: location.line ? 'source' : 'preview',
@@ -322,7 +332,7 @@ export const useFileStore = create<FileState>()((set, get) => ({
       }
       set({
         selectedFile: null,
-        fileContent: null,
+        fileContent: null, fileLoadError: null,
         isLoadingContent: false,
         editContent: null,
         revealTarget: null,
@@ -331,7 +341,7 @@ export const useFileStore = create<FileState>()((set, get) => ({
     } else {
       set({
         selectedFile: path,
-        fileContent: null,
+        fileContent: null, fileLoadError: null,
         isLoadingContent: true,
         previewMode: location?.line ? 'source' : 'preview',
         previewLocation,
@@ -354,24 +364,24 @@ export const useFileStore = create<FileState>()((set, get) => ({
           if (get().selectedFile === path) {
             set({ fileContent: dataUrl, isLoadingContent: false });
           }
-        } catch {
+        } catch (error) {
           if (get().selectedFile === path) {
-            set({ fileContent: null, isLoadingContent: false });
+            set({ fileContent: null, fileLoadError: String(error), isLoadingContent: false });
           }
         }
       } else if (EXTERNAL_ONLY_FILE_EXTENSIONS.has(ext)) {
         // Office/archive/database files render a local file card with an
         // explicit "Open with default app" action. Avoid trying to decode the
         // binary as UTF-8 and then probing directory landing files.
-        set({ fileContent: null, isLoadingContent: false });
+        set({ fileContent: null, fileLoadError: null, isLoadingContent: false });
       } else {
         try {
           const content = await bridge.readFileContent(path);
           // Only update if selectedFile hasn't changed during the async call
           if (get().selectedFile === path) {
-            set({ fileContent: content, isLoadingContent: false });
+            set({ fileContent: content, fileLoadError: null, isLoadingContent: false });
           }
-        } catch {
+        } catch (error) {
           // File read failed — might be a directory. Try common index files.
           const dirPath = path.replace(/\/$/, '');
           const candidates = [...DIRECTORY_LANDING_FILE_NAMES];
@@ -382,7 +392,7 @@ export const useFileStore = create<FileState>()((set, get) => ({
               const indexPath = `${dirPath}/${file}`;
               const content = await bridge.readFileContent(indexPath);
               if (get().selectedFile === path) {
-                set({ selectedFile: indexPath, fileContent: content, isLoadingContent: false });
+                set({ selectedFile: indexPath, fileContent: content, fileLoadError: null, isLoadingContent: false });
               }
               found = true;
               break;
@@ -391,7 +401,7 @@ export const useFileStore = create<FileState>()((set, get) => ({
             }
           }
           if (!found && get().selectedFile === path) {
-            set({ fileContent: '// Error loading file', isLoadingContent: false });
+            set({ fileContent: null, fileLoadError: String(error), isLoadingContent: false });
           }
         }
       }
@@ -400,7 +410,7 @@ export const useFileStore = create<FileState>()((set, get) => ({
 
   clearSelection: () => set({
     selectedFile: null,
-    fileContent: null,
+    fileContent: null, fileLoadError: null,
     isLoadingContent: false,
     editContent: null,
     previewLocation: null,
@@ -408,7 +418,7 @@ export const useFileStore = create<FileState>()((set, get) => ({
 
   closePreview: () => set({
     selectedFile: null,
-    fileContent: null,
+    fileContent: null, fileLoadError: null,
     isLoadingContent: false,
     editContent: null,
     previewLocation: null,
@@ -426,6 +436,7 @@ export const useFileStore = create<FileState>()((set, get) => ({
         [sessionId]: {
           selectedFile: state.selectedFile,
           fileContent: state.fileContent,
+          fileLoadError: state.fileLoadError,
           previewMode: state.previewMode,
           editContent: state.editContent,
           revealTarget: state.revealTarget,
@@ -439,7 +450,7 @@ export const useFileStore = create<FileState>()((set, get) => ({
     if (!snapshot) {
       return {
         selectedFile: null,
-        fileContent: null,
+        fileContent: null, fileLoadError: null,
         isLoadingContent: false,
         editContent: null,
         previewLocation: null,
@@ -451,6 +462,7 @@ export const useFileStore = create<FileState>()((set, get) => ({
     return {
       selectedFile: snapshot.selectedFile,
       fileContent: snapshot.fileContent,
+      fileLoadError: snapshot.fileLoadError ?? null,
       isLoadingContent: false,
       previewMode: snapshot.previewMode,
       // A line/anchor reference is a one-shot navigation instruction. Returning
@@ -547,10 +559,10 @@ export const useFileStore = create<FileState>()((set, get) => ({
       ]);
       if (BINARY_PREVIEW.has(ext)) {
         const dataUrl = await bridge.readFileBase64(path);
-        if (get().selectedFile === path) set({ fileContent: dataUrl });
+        if (get().selectedFile === path) set({ fileContent: dataUrl, fileLoadError: null });
       } else {
         const content = await bridge.readFileContent(path);
-        if (get().selectedFile === path) set({ fileContent: content });
+        if (get().selectedFile === path) set({ fileContent: content, fileLoadError: null });
       }
     } catch {
       // Silently fail — keep existing content
@@ -664,12 +676,27 @@ export const useFileStore = create<FileState>()((set, get) => ({
     return task;
   },
 
-  openFileReference: async (reference, rootHint) => {
+  resolveFileReference: async (reference, rootHint, candidates, tabId) => {
     const fallbackRoot = rootHint || get().rootPath;
     const parsed = typeof reference === 'string'
       ? parseFileReference(reference, { basePath: fallbackRoot, explicit: true })
       : reference;
-    if (!parsed) return false;
+    if (!parsed) return null;
+
+    // Probe every concrete citation before any recursive recovery search.
+    // A click authorizes reading exactly the existing target (including Desktop
+    // files), without granting the entire home directory or write access.
+    const options = candidates?.length ? candidates : [parsed];
+    const expanded = await Promise.all(options.map(async (candidate) => {
+      if (!candidate.path.startsWith('~/')) return candidate;
+      const home = await bridge.getHomeDir();
+      return { ...candidate, path: `${home.replace(/\/$/, '')}/${candidate.path.slice(2)}` };
+    }));
+    const exact = await bridge.resolveFileReference(expanded.map((value) => value.path), tabId);
+    if (exact) {
+      return { ...expanded[exact.candidate_index], path: exact.path,
+        kind: exact.is_dir ? 'folder' : 'file' };
+    }
 
     if (fallbackRoot && (get().rootPath !== fallbackRoot || get().tree.length === 0)) {
       await get().loadTree(fallbackRoot);
@@ -770,8 +797,25 @@ export const useFileStore = create<FileState>()((set, get) => ({
 
     // Never feed an unresolved reference into the preview. That was the source
     // of the one-line "// Error loading file" tab for bare historical names.
-    if (!targetNode) return false;
+    if (!targetNode) return null;
+    return { ...parsed, path: target, kind: targetNode.is_dir ? 'folder' : 'file' };
+  },
 
+  openFileReference: async (reference, rootHint, tabId) => {
+    const parsed = await get().resolveFileReference(reference, rootHint, undefined, tabId);
+    if (!parsed) return false;
+    const target = parsed.path;
+    const fallbackRoot = rootHint || get().rootPath;
+    if (fallbackRoot && (get().rootPath !== fallbackRoot || get().tree.length === 0)) {
+      await get().loadTree(fallbackRoot);
+    }
+    const rootPath = get().rootPath;
+    let targetNode = findNodeByPath(get().tree, target);
+    if (!targetNode && parsed.kind === 'folder') {
+      const children = await bridge.readFileTree(target, FILE_TREE_READ_DEPTH);
+      targetNode = { name: target.split('/').pop() || target, path: target,
+        is_dir: true, children, children_truncated: false };
+    }
     const targetIsDirectory = targetNode?.is_dir || parsed.kind === 'folder';
     const toExpand = computeRevealExpansions(target, rootPath, targetIsDirectory);
 

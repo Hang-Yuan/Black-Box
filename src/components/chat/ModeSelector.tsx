@@ -1,5 +1,5 @@
 import { type ReactNode, useState, useRef, useEffect } from 'react';
-import { useSettingsStore, type SessionMode } from '../../stores/settingsStore';
+import { useSettingsStore, setSessionModeLocal, syncSessionModeToCLI, type SessionMode } from '../../stores/settingsStore';
 import { useChatStore, generateMessageId } from '../../stores/chatStore';
 import { useSessionStore } from '../../stores/sessionStore';
 import { useT } from '../../lib/i18n';
@@ -70,8 +70,13 @@ export function ModeSelector({
   compact?: boolean;
 }) {
   const t = useT();
-  const sessionMode = useSettingsStore((s) => s.sessionMode);
-  const setSessionMode = useSettingsStore((s) => s.setSessionMode);
+  const selectedMode = useSettingsStore((s) => s.sessionMode);
+  const tabId = useSessionStore((s) => s.selectedSessionId);
+  const runtimeMode = useChatStore((s) => {
+    const meta = tabId ? s.tabs.get(tabId)?.sessionMeta : undefined;
+    return meta?.stdinId ? meta.snapshotMode : undefined;
+  });
+  const sessionMode = runtimeMode ?? selectedMode;
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
@@ -98,11 +103,23 @@ export function ModeSelector({
     bypass: { i18nKey: 'cmd.switchedToBypass', icon: '⭐' },
   };
 
-  const switchMode = (mode: SessionMode) => {
+  const switchMode = async (mode: SessionMode) => {
     if (mode === sessionMode) return;
-    setSessionMode(mode);
-    const fb = MODE_FEEDBACK[mode];
     const modeTabId = useSessionStore.getState().selectedSessionId;
+    setSessionModeLocal(mode);
+    try {
+      // Reapply even when the saved choice already matches but the live
+      // process has a different mode. Only acknowledge a successful write.
+      await syncSessionModeToCLI(mode);
+    } catch (error) {
+      console.error('[BLACKBOX] Failed to apply permission mode:', error);
+      if (modeTabId) useChatStore.getState().addMessage(modeTabId, {
+        id: generateMessageId(), role: 'system', type: 'text',
+        content: t('cmd.modeSwitchFailed'), commandType: 'error', timestamp: Date.now(),
+      });
+      return;
+    }
+    const fb = MODE_FEEDBACK[mode];
     if (modeTabId) {
       useChatStore.getState().addMessage(modeTabId, {
         id: generateMessageId(),

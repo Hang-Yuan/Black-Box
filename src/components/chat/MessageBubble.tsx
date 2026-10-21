@@ -1,11 +1,12 @@
 import { memo, useState, useCallback, type ReactNode } from 'react';
-import { type ChatMessage } from '../../stores/chatStore';
+import { type ChatMessage, type MessageAttachment } from '../../stores/chatStore';
 import { useFileStore } from '../../stores/fileStore';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { parseFileReference, type ParsedFileReference } from '../../stores/fileReveal';
 import { useLightboxStore } from '../shared/ImageLightbox';
 import { useT } from '../../lib/i18n';
 import { MarkdownRenderer } from '../shared/MarkdownRenderer';
+import { FileReferenceButton } from '../shared/FileReferenceButton';
 import { CommandProcessingCard } from './CommandProcessingCard';
 import { PlanReviewCard } from './PlanReviewCard';
 import { PermissionCard } from './PermissionCard';
@@ -14,6 +15,7 @@ import { AiAvatar } from '../shared/AiAvatar';
 import { UserAvatar } from '../shared/UserAvatar';
 import { DiagnosticMessage } from './DiagnosticMessage';
 import { isDiagnosticMessage } from '../../lib/message-semantics';
+import { isOpenInteraction } from '../../lib/interaction-state';
 import { useSessionStore } from '../../stores/sessionStore';
 import {
   sanitizeAssistantTextForDisplay,
@@ -45,17 +47,17 @@ export const MessageBubble = memo(function MessageBubble({ message, isFirstInGro
   if (isDiagnosticMessage(message)) return <DiagnosticMessage message={message} />;
   if (message.role === 'system' && message.commandType === 'processing') return <CommandProcessingCard message={message} />;
   if (message.role === 'system' && message.commandType) return <CommandFeedbackMsg message={message} />;
-  // Unresolved question/plan_review cards are rendered as floating overlays
-  // above the InputBar. Only show them inline once resolved.
-  if (message.type === 'question' && !message.resolved) return null;
+  // Only open interactions float above the composer. Closed requests remain
+  // readable in history even when they ended without an answer.
+  if (message.type === 'question' && isOpenInteraction(message)) return null;
   if (message.type === 'question') return <QuestionCard message={message} />;
   if (message.type === 'todo') return <TodoMsg message={message} />;
-  if (message.type === 'plan_review' && !message.resolved) return null;
+  if (message.type === 'plan_review' && isOpenInteraction(message)) return null;
   if (message.type === 'plan_review') return <PlanReviewCard message={message} />;
   if (message.type === 'tool_use') return <ToolUseMsg message={message} />;
   if (message.type === 'tool_result') return <ToolResultMsg message={message} />;
   // Unresolved permission cards are rendered as floating overlays above InputBar
-  if (message.type === 'permission' && !message.resolved && message.interactionState !== 'resolved') return null;
+  if (message.type === 'permission' && isOpenInteraction(message)) return null;
   if (message.type === 'permission') return <PermissionCard message={message} />;
   if (message.type === 'plan') return <PlanMsg message={message} />;
   return <AssistantMsg message={message} isFirstInGroup={isFirstInGroup} basePath={basePath} />;
@@ -93,13 +95,7 @@ function renderUserFileReference(
   key: number,
 ): ReactNode {
   return (
-    <button
-      key={key}
-      type="button"
-      onClick={(e) => {
-        e.stopPropagation();
-        openFileReference(reference);
-      }}
+    <FileReferenceButton key={key} reference={reference}
       className="inline-flex items-center gap-1 px-2 py-0.5 mx-0.5
         bg-white/15 border border-white/40 rounded-full
         text-xs font-medium cursor-pointer
@@ -112,7 +108,7 @@ function renderUserFileReference(
         {reference.kind === 'folder' ? '📁' : '📄'}
       </span>
       <span className="max-w-[240px] truncate">{label}</span>
-    </button>
+    </FileReferenceButton>
   );
 }
 
@@ -171,7 +167,7 @@ function UserMsg({ message, deliveryLabel }: Props) {
   const lines = content.split('\n');
   const isLong = lines.length > USER_MSG_COLLAPSE_LINES || content.length > 600;
   const displayContent = (!expanded && isLong)
-    ? lines.slice(0, USER_MSG_COLLAPSE_LINES).join('\n')
+    ? lines.slice(0, USER_MSG_COLLAPSE_LINES).join('\n').slice(0, 600)
     : content;
 
   const handleCopy = useCallback(() => {
@@ -182,10 +178,20 @@ function UserMsg({ message, deliveryLabel }: Props) {
   }, [content]);
 
   if (peer) {
-    return <div className="rounded-lg border border-border-subtle bg-bg-secondary px-4 py-3 text-sm">
-      <button className="mb-2 text-xs text-accent hover:underline" title={peer[1]}
-        onClick={() => useSessionStore.getState().setSelectedSession(peer[1])}>↗ {peerTitle}</button>
-      <div className="whitespace-pre-wrap break-words text-text-primary">{peer[3]}</div>
+    const preview = peer[3].replace(/\s+/g, ' ').trim();
+    return <div data-testid="peer-message" className="rounded-lg border border-border-subtle bg-bg-secondary px-4 py-3 text-sm min-w-0">
+      <div className="flex items-center justify-between gap-3">
+        <button className="min-w-0 truncate text-xs text-accent hover:underline" title={peerTitle}
+          onClick={() => useSessionStore.getState().setSelectedSession(peer[1])}>↗ {t('msg.peerSource')} {peerTitle}</button>
+        <button type="button" data-testid="peer-message-toggle" aria-expanded={expanded}
+          aria-controls={`peer-body-${message.id}`} onClick={() => setExpanded(!expanded)}
+          className="shrink-0 text-xs text-text-secondary hover:text-text-primary">
+          <span aria-hidden>{expanded ? '▾' : '▸'}</span> {t(expanded ? 'msg.collapseMessage' : 'msg.expandMessage')}
+        </button>
+      </div>
+      {expanded
+        ? <div id={`peer-body-${message.id}`} className="mt-2 max-h-[60vh] overflow-y-auto whitespace-pre-wrap break-words text-text-primary">{peer[3]}</div>
+        : <p className="mt-1.5 line-clamp-2 break-words text-xs text-text-tertiary">{preview.slice(0, 160)}{preview.length > 160 ? '…' : ''}</p>}
     </div>;
   }
 
@@ -219,38 +225,24 @@ function UserMsg({ message, deliveryLabel }: Props) {
           </button>
         )}
         {attachments && attachments.length > 0 && (
-          <div className="flex flex-wrap gap-1.5 mt-2">
-            {attachments.map((att, i) => (
-              <button
-                key={i}
-                onClick={() => {
-                  if (att.isImage) {
-                    useLightboxStore.getState().openFile(att.path, att.name);
-                  } else {
-                    openFilePath(att.path);
-                  }
-                }}
-                className="inline-flex items-center gap-2 px-2.5 py-1.5
-                  bg-white/10 hover:bg-white/20 rounded-md border border-white/15
-                  transition-smooth cursor-pointer text-left"
-              >
-                {att.isImage && att.preview ? (
-                  <img src={att.preview} alt="" className="w-8 h-8 rounded object-cover" />
-                ) : (
-                  <span className="flex items-center justify-center w-8 h-8 rounded
-                    bg-white/10 text-[10px] font-mono font-semibold uppercase opacity-80">
-                    {getFileExt(att.name) || (
-                      <svg width="14" height="14" viewBox="0 0 12 12" fill="none"
-                        stroke="currentColor" strokeWidth="1.2">
-                        <path d="M7 1H3a1 1 0 00-1 1v8a1 1 0 001 1h6a1 1 0 001-1V4L7 1z" />
-                        <path d="M7 1v3h3" />
-                      </svg>
-                    )}
-                  </span>
-                )}
-                <span className="text-xs truncate max-w-[180px]">{att.name}</span>
-              </button>
-            ))}
+          <div className="mt-2 space-y-1.5 whitespace-normal">
+            <div className="flex flex-wrap gap-1.5">
+              {attachments.map((att) => <AttachmentButton key={att.path} attachment={att} />)}
+            </div>
+            {attachments.some((att) => att.detailPaths?.length) && (
+              <details data-testid="image-details" className="text-xs">
+                <summary className="cursor-pointer text-text-inverse/65 hover:text-text-inverse/90 py-1">
+                  {t('msg.imageDetails').replace('{n}', String(attachments.reduce((count, att) => count + (att.detailPaths?.length ?? 0), 0)))}
+                </summary>
+                <div className="flex flex-wrap gap-1.5 mt-1 max-h-56 overflow-y-auto">
+                  {attachments.flatMap((att) => (att.detailPaths ?? []).map((path) => (
+                    <AttachmentButton key={path} attachment={{
+                      name: path.split(/[\\/]/).pop() || path, path, isImage: true,
+                    }} />
+                  )))}
+                </div>
+              </details>
+            )}
           </div>
         )}
         {(deliveryLabel || message.isSteer) && (
@@ -262,6 +254,29 @@ function UserMsg({ message, deliveryLabel }: Props) {
       </div>
       <UserAvatar size="w-[60px] h-[60px] text-lg" className="mt-0.5" />
     </div>
+  );
+}
+
+function AttachmentButton({ attachment: att }: { attachment: MessageAttachment }) {
+  const reference = parseFileReference(att.path, { explicit: true,
+    basePath: useSettingsStore.getState().workingDirectory });
+  if (!reference) return <span>{att.name}</span>;
+  return (
+    <FileReferenceButton reference={reference} data-testid="message-attachment" title={att.name}
+      onOpen={att.isImage ? (target) => useLightboxStore.getState().openFile(target.path, att.name) : undefined}
+      className="inline-flex items-center gap-2 px-2.5 py-1.5 max-w-full
+        bg-white/10 hover:bg-white/20 rounded-md border border-white/15
+        transition-smooth cursor-pointer text-left">
+      {att.isImage && att.preview ? (
+        <img src={att.preview} alt="" className="w-8 h-8 rounded object-cover shrink-0" />
+      ) : (
+        <span className="flex items-center justify-center w-8 h-8 rounded shrink-0
+          bg-white/10 text-[10px] font-mono font-semibold uppercase opacity-80">
+          {getFileExt(att.name) || '📄'}
+        </span>
+      )}
+      <span className="text-xs truncate max-w-[180px]">{att.name}</span>
+    </FileReferenceButton>
   );
 }
 

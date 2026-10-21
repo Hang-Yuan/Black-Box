@@ -37,7 +37,7 @@ describe('interactive Claude Code permission modes', () => {
     expect(inputBarSource).toContain('content: submittedUserText,');
     expect(inputBarSource).toContain('pendingTurnInput: submittedUserText,');
     expect(inputBarSource).not.toContain('text = `${cmdPart} ${restText}`;');
-    expect(inputBarSource).toContain('await bridge.setPermissionMode(');
+    expect(inputBarSource).toContain('await syncSessionModeToCLI(nextMode)');
     expect(backendSource).toContain('"/manual", "Switch to manual permission mode"');
     expect(backendSource).toContain('"/auto", "Switch to automatic permission mode"');
   });

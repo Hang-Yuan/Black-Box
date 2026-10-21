@@ -144,6 +144,22 @@ export function PermissionCard({ message }: Props) {
     };
   }, [handleRespond, isPending]);
 
+  if (isResolved || isExpired) {
+    return (
+      <details data-testid="closed-permission" className="ml-[72px] rounded-lg border border-border-subtle bg-bg-secondary/30 text-text-muted">
+        <summary className="cursor-pointer px-3 py-2 text-xs">
+          {isResolved ? t('msg.responded') : t('msg.permissionEnded')}
+          {toolName && <code className="ml-2 text-[10px]">{toolName}</code>}
+        </summary>
+        <div className="px-3 pb-3 text-[11px]">
+          {description && <p className="mb-2">{description}</p>}
+          {inputPreview && <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap break-words font-mono">{inputPreview}</pre>}
+          {isExpired && message.interactionError && <p className="mt-2">{message.interactionError}</p>}
+        </div>
+      </details>
+    );
+  }
+
   return (
     <div className={`ml-[72px] animate-scale-in ${isResolved || isExpired ? 'opacity-60' : ''}`}
       {...(import.meta.env.DEV && { 'data-testid': 'permission-card' })}>

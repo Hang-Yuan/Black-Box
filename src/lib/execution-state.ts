@@ -31,5 +31,5 @@ export function projectExecutionEvent(state: ExecutionState, event: any) {
   };
   // Old final supplements remain renderable, while their activity and terminal
   // receipts cannot mutate the current execution's running state.
-  return { duplicate, progress, next };
+  return { duplicate, progress, stale: alreadyClosed || olderExecution, next };
 }

@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { settingsEvents } from '../lib/settingsEvents';
+import { useSessionStore } from './sessionStore';
+import { useChatStore } from './chatStore';
 
 // --- Types ---
 
@@ -21,6 +23,10 @@ export type ModelId = ModelTier;
  * interactive session option.
  */
 export type SessionMode = 'code' | 'ask' | 'plan' | 'auto' | 'bypass';
+export function isSessionMode(value: unknown): value is SessionMode {
+  return value === 'code' || value === 'ask' || value === 'plan'
+    || value === 'auto' || value === 'bypass';
+}
 /** CLI permission mode for the SDK control protocol */
 export type CliPermissionMode = 'acceptEdits' | 'manual' | 'plan' | 'auto' | 'bypassPermissions';
 export type Locale = 'zh' | 'en';
@@ -303,6 +309,11 @@ export const useSettingsStore = create<SettingsState>()(
         const old = get().sessionMode;
         set(() => ({ sessionMode: mode }));
         if (old !== mode) settingsEvents.emit('session-mode-changed', { old, next: mode });
+        if (!_skipNextModeSync) {
+          void syncSessionModeToCLI(mode).catch((err: unknown) => {
+            console.error('[BLACKBOX] Failed to set permission mode:', err);
+          });
+        }
       },
 
       setLocale: (locale) =>
@@ -513,7 +524,8 @@ export function getEffectiveThinking(meta: { snapshotThinking?: ThinkingLevel } 
 }
 
 // --- Runtime mode switching via SDK control protocol ---
-// When sessionMode changes and there's an active CLI session, send set_permission_mode.
+// Explicit mode selections update the captured process, including reapplying
+// an unchanged global value. Hydration and tab restoration are local-only.
 
 let _skipNextModeSync = false;
 
@@ -521,41 +533,47 @@ let _skipNextModeSync = false;
  *  Use when CLI already switched modes internally (e.g. after ExitPlanMode allow). */
 export function setSessionModeLocal(mode: SessionMode): void {
   _skipNextModeSync = true;
-  useSettingsStore.getState().setSessionMode(mode);
+  try {
+    useSettingsStore.getState().setSessionMode(mode);
+  } finally {
+    // A local restore must never suppress the next explicit mode change.
+    _skipNextModeSync = false;
+  }
 }
 
-// Phase 2 §2.3 runtime sync policy:
-//
-// - sessionMode change → SDK control protocol `set_permission_mode` on the
-//   live session (no kill). Handled here.
-// - selectedModel / thinkingLevel / activeProviderId change → DO NOT kill.
-//   InputBar.handleSubmit detects the spawnConfigHash mismatch on the next
-//   user send and handles teardown + resume spawn. Killing here would drop
-//   in-flight turns and cross-tab races between the sidebar and pre-warm.
-useSettingsStore.subscribe((state, prevState) => {
-  if (state.sessionMode === prevState.sessionMode) return;
+const modeSyncQueues = new Map<string, Promise<void>>();
 
-  if (_skipNextModeSync) {
-    _skipNextModeSync = false;
-    return;
-  }
-
-  const cliMode = mapSessionModeToPermissionMode(state.sessionMode);
-
-  // Dynamically import to avoid circular deps
-  Promise.all([
-    import('../lib/tauri-bridge'),
-    import('./chatStore'),
-  ]).then(([{ bridge }, { getActiveTabState }]) => {
-    const stdinId = getActiveTabState().sessionMeta.stdinId;
-    if (!stdinId) return; // No active session
-
-    bridge.setPermissionMode(stdinId, cliMode).catch((err: unknown) => {
-      console.error('[BLACKBOX] Failed to set permission mode:', err);
+/** Capture ownership before yielding, and publish the runtime mode only after
+ * the control write succeeds. Tab selection must not redirect this request. */
+export function syncSessionModeToCLI(mode: SessionMode): Promise<void> {
+  const tabId = useSessionStore.getState().selectedSessionId;
+  const stdinId = tabId ? useChatStore.getState().getTab(tabId)?.sessionMeta.stdinId : undefined;
+  if (!tabId || !stdinId) return Promise.resolve();
+  const cliMode = mapSessionModeToPermissionMode(mode);
+  const ownsProcess = () => useChatStore.getState().getTab(tabId)?.sessionMeta.stdinId === stdinId;
+  const previous = modeSyncQueues.get(stdinId) ?? Promise.resolve();
+  const attempt = previous.catch(() => {}).then(async () => {
+    if (!ownsProcess()) throw new Error('SESSION_MODE_OWNER_CHANGED');
+    const { bridge } = await import('../lib/tauri-bridge');
+    if (!ownsProcess()) throw new Error('SESSION_MODE_OWNER_CHANGED');
+    await bridge.setPermissionMode(stdinId, cliMode);
+    if (!ownsProcess()) throw new Error('SESSION_MODE_OWNER_CHANGED');
+    const meta = useChatStore.getState().getTab(tabId)!.sessionMeta;
+    useChatStore.getState().setSessionMeta(tabId, {
+      snapshotMode: mode,
+      ...(meta.configSnapshot ? { configSnapshot: { ...meta.configSnapshot, permissionMode: cliMode } } : {}),
     });
-  }).catch((err: unknown) => {
-    // Dynamic imports can fail during WebView/test teardown. The mode remains
-    // persisted and will still be applied to the next CLI spawn.
-    console.error('[BLACKBOX] Failed to load runtime mode bridge:', err);
+    if (modeSyncQueues.get(stdinId) === attempt
+      && useSessionStore.getState().selectedSessionId === tabId) {
+      setSessionModeLocal(mode);
+    }
+    const { rememberConversationSessionMode } = await import('../lib/conversation-runtime-preferences');
+    await rememberConversationSessionMode(tabId, mode);
   });
-});
+  modeSyncQueues.set(stdinId, attempt);
+  void attempt.finally(() => {
+    if (modeSyncQueues.get(stdinId) === attempt) modeSyncQueues.delete(stdinId);
+  }).catch(() => {});
+  return attempt;
+}
+

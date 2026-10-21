@@ -3,6 +3,8 @@ import { isUnreadReplyCandidate } from '../../lib/conversation-unread';
 import { ConversationHandoff } from './ConversationHandoff';
 import { ConversationTools } from './ConversationTools';
 import { classifySessionSilence, projectContextPressure, resolveDisplayedContextWindow } from '../../lib/context-recovery';
+import { isCompactionActive, type CompactionState } from '../../lib/compaction-state';
+import { isOpenInteraction } from '../../lib/interaction-state';
 import {
   captureConversationViewport,
   pinConversationViewport,
@@ -650,80 +652,6 @@ function formatTokens(n: number): string {
   return String(n);
 }
 
-/** Cycling typewriter text for thinking phase — like Claude Code website "Built for > coders" */
-const THINKING_WORD_COUNT = 17;
-const TYPING_SPEED = 80;      // ms per character (typing)
-const DELETING_SPEED = 40;    // ms per character (deleting)
-const PAUSE_DURATION = 2500;  // ms to hold full word
-const TRANSITION_DELAY = 300; // ms between delete and next word
-
-/** Fisher-Yates shuffle, always starts with index 0 ("思考中"/"Thinking") */
-function shuffledOrder(count: number): number[] {
-  const arr = Array.from({ length: count }, (_, i) => i);
-  for (let i = arr.length - 1; i > 1; i--) {
-    const j = 1 + Math.floor(Math.random() * i); // skip index 0
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
-
-function CyclingThinkingText() {
-  const t = useT();
-  const [order, setOrder] = useState(() => shuffledOrder(THINKING_WORD_COUNT));
-  const [cursor, setCursor] = useState(0);
-  const [displayText, setDisplayText] = useState('');
-  const [phase, setPhase] = useState<'typing' | 'pausing' | 'deleting' | 'waiting'>('typing');
-
-  const wordIndex = order[cursor];
-  const fullWord = t(`chat.thinkingCycle.${wordIndex}`);
-
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout>;
-
-    if (phase === 'typing') {
-      if (displayText.length < fullWord.length) {
-        timer = setTimeout(() => {
-          setDisplayText(fullWord.slice(0, displayText.length + 1));
-        }, TYPING_SPEED);
-      } else {
-        timer = setTimeout(() => setPhase('pausing'), 0);
-      }
-    } else if (phase === 'pausing') {
-      timer = setTimeout(() => setPhase('deleting'), PAUSE_DURATION);
-    } else if (phase === 'deleting') {
-      if (displayText.length > 0) {
-        timer = setTimeout(() => {
-          setDisplayText(displayText.slice(0, -1));
-        }, DELETING_SPEED);
-      } else {
-        const nextCursor = cursor + 1;
-        if (nextCursor >= THINKING_WORD_COUNT) {
-          // Reshuffle when all words shown
-          setOrder(shuffledOrder(THINKING_WORD_COUNT));
-          setCursor(0);
-        } else {
-          setCursor(nextCursor);
-        }
-        setPhase('waiting');
-      }
-    } else if (phase === 'waiting') {
-      timer = setTimeout(() => {
-        setDisplayText('');
-        setPhase('typing');
-      }, TRANSITION_DELAY);
-    }
-
-    return () => clearTimeout(timer);
-  }, [displayText, phase, fullWord, cursor]);
-
-  return (
-    <span className="inline-flex items-baseline">
-      <span>{displayText}</span>
-      <span className="text-text-tertiary">...</span>
-    </span>
-  );
-}
-
 function formatApiRetryText(retry: ApiRetryStatus, t: (key: string) => string): string {
   const attempt = retry.attempt
     ? retry.maxRetries
@@ -741,18 +669,20 @@ function formatApiRetryText(retry: ApiRetryStatus, t: (key: string) => string): 
 }
 
 /** Activity indicator with elapsed time and token count */
-function ActivityIndicator({
+export function ActivityIndicator({
   activityStatus,
   sessionMeta,
   sessionStatus,
   activeBackgroundCount,
   leadResponseFinished,
+  waitingFor,
 }: {
   activityStatus: { phase: string; toolName?: string };
-  sessionMeta: { turnStartTime?: number; outputTokens?: number; inputTokens?: number; contextInputTokens?: number; lastProgressAt?: number; apiRetry?: ApiRetryStatus; recoveryPhase?: string; contextRemaining?: number; spawnedModel?: string; model?: string };
+  sessionMeta: { turnStartTime?: number; outputTokens?: number; inputTokens?: number; contextInputTokens?: number; lastProgressAt?: number; apiRetry?: ApiRetryStatus; recoveryPhase?: string; compaction?: CompactionState; contextRemaining?: number; spawnedModel?: string; model?: string };
   sessionStatus?: string;
   activeBackgroundCount: number;
   leadResponseFinished: boolean;
+  waitingFor?: string;
 }) {
   const t = useT();
   const [now, setNow] = useState(Date.now());
@@ -763,6 +693,10 @@ function ActivityIndicator({
   }, []);
 
   const isStopping = sessionStatus === 'stopping';
+  const waitingForUser = !isStopping && Boolean(waitingFor || activityStatus.phase === 'awaiting');
+  const compact = sessionMeta.compaction;
+  const compactActive = !isStopping && !waitingForUser && isCompactionActive(compact);
+  const compacting = compactActive && compact?.phase === 'compacting';
   const retryStatus = !isStopping ? sessionMeta.apiRetry : undefined;
   const isStarting = sessionStatus === 'running'
     && activityStatus.phase === 'idle';
@@ -772,6 +706,9 @@ function ActivityIndicator({
   const backgroundRunningText = t('agents.backgroundRunning')
     .replace('{count}', String(activeBackgroundCount));
   const phaseText = isStopping ? t('chat.stopping')
+    : waitingForUser ? t(waitingFor === 'question' ? 'chat.awaitingQuestion' : 'chat.awaiting')
+    : compacting ? t('cmd.compacting')
+    : compactActive ? t('chat.compactResuming')
     : sessionMeta.recoveryPhase === 'compacting' ? t('chat.autoCompacting')
     : sessionMeta.recoveryPhase === 'resuming' ? t('chat.reconnecting')
     : sessionMeta.recoveryPhase === 'first_event' ? t('chat.startingAgent')
@@ -789,9 +726,14 @@ function ActivityIndicator({
 
   const elapsed = sessionMeta.turnStartTime ? formatElapsedCompact(now - sessionMeta.turnStartTime) : null;
   const tokens = sessionMeta.outputTokens ? formatTokens(sessionMeta.outputTokens) : null;
-  const statsText = elapsed
+  const turnStatsText = elapsed
     ? tokens ? `(${elapsed} · ↓ ${tokens})` : `(${elapsed})`
     : null;
+  const compactStatsText = compactActive && compact
+    ? `(${formatElapsedCompact(now - compact.startedAt)}${compact.outputChars === undefined ? ''
+      : ` · ${t('chat.compactOutputChars').replace('{count}', compact.outputChars.toLocaleString())}`})`
+    : null;
+  const statsText = compactStatsText ?? turnStatsText;
 
   // Show measured occupancy at 60%; reserve compaction advice for high usage.
   const _selectedModel = useSettingsStore((s) => s.selectedModel);
@@ -820,13 +762,18 @@ function ActivityIndicator({
   const contextWarning = !isStopping && contextPressure.visible;
 
   // Stall detection: 120s of silence (no stream activity), not total elapsed time.
+  const progressAt = compactActive && compact
+    ? compact.phase === 'compacting' ? compact.lastOutputAt ?? compact.startedAt
+      : compact.finishedAt ?? compact.lastOutputAt ?? compact.startedAt
+    : sessionMeta.lastProgressAt;
   const stallWarning = !isStopping
-    && !!sessionMeta.lastProgressAt
+    && !waitingForUser
+    && !!progressAt
     && !!elapsed
-    && (now - sessionMeta.lastProgressAt) > 120_000;
+    && (now - progressAt) > 120_000;
 
   const isRetrying = Boolean(retryStatus);
-  const isThinking = !isRetrying && !isStopping && !isStarting && activityStatus.phase === 'thinking';
+  const isThinking = !compactActive && !waitingForUser && !isRetrying && !isStopping && !isStarting && activityStatus.phase === 'thinking';
 
   return (
     <div className={`flex items-center gap-1.5 py-1 ${isStopping ? 'px-2.5 rounded-full border border-warning/20 bg-warning/5 w-fit' : ''}`}>
@@ -837,7 +784,7 @@ function ActivityIndicator({
           ${isThinking ? '' : 'animate-pulse-soft'}`}>/</span>
       )}
       <span className="text-sm text-text-muted">
-        {isThinking ? <CyclingThinkingText /> : phaseText}
+        {phaseText}
         {statsText && (
           <span className={`ml-1.5 ${stallWarning ? 'text-red-400' : 'text-text-tertiary'}`}>{statsText}</span>
         )}
@@ -847,7 +794,10 @@ function ActivityIndicator({
           <svg className="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 20 20" fill="currentColor">
             <path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a.75.75 0 000 1.5h.253a.25.25 0 01.244.304l-.459 2.066A1.75 1.75 0 0010.747 15H11a.75.75 0 000-1.5h-.253a.25.25 0 01-.244-.304l.459-2.066A1.75 1.75 0 009.253 9H9z" clipRule="evenodd" />
           </svg>
-          {classifySessionSilence({ now, lastProgressAt: sessionMeta.lastProgressAt }) === 'stalled' ? t('chat.stalledDetailed') : t('chat.slowDetailed')}
+          {compactActive
+            ? (compacting ? t('chat.compactNoOutput') : t('chat.compactResumeSlow'))
+              .replace('{elapsed}', formatElapsedCompact(now - progressAt!))
+            : classifySessionSilence({ now, lastProgressAt: progressAt }) === 'stalled' ? t('chat.stalledDetailed') : t('chat.slowDetailed')}
         </span>
       )}
       {contextWarning && !stallWarning && (
@@ -873,6 +823,7 @@ export function ChatPanel() {
   const sessionStatus = useActiveTab((t) => t.sessionStatus);
   const sessionMeta = useActiveTab((t) => t.sessionMeta);
   const activityStatus = useActiveTab((t) => t.activityStatus);
+  const waitingFor = useActiveTab((t) => t.waitingFor);
   const pendingUserMessages = useActiveTab((t) => t.pendingUserMessages);
   const sidebarOpen = useSettingsStore((s) => s.sidebarOpen);
   const toggleSidebar = useSettingsStore((s) => s.toggleSidebar);
@@ -1059,8 +1010,8 @@ export function ChatPanel() {
   );
   const hasPendingQuestion = useMemo(
     () => messages.some(
-      (message) => message.type === 'question' && !message.resolved
-        && message.interactionState !== 'resolved' && message.interactionState !== 'sending',
+      (message) => message.type === 'question' && isOpenInteraction(message)
+        && message.interactionState !== 'sending',
     ),
     [messages],
   );
@@ -1482,6 +1433,7 @@ export function ChatPanel() {
                 sessionStatus={sessionStatus}
                 activeBackgroundCount={activeBackgroundCount}
                 leadResponseFinished={leadResponseFinished}
+                waitingFor={waitingFor}
               />
             )}
           </div>

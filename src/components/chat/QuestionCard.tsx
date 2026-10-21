@@ -4,6 +4,7 @@ import { bridge } from '../../lib/tauri-bridge';
 import { useT } from '../../lib/i18n';
 import { buildAskUserQuestionAnswers } from '../../lib/ask-user-question';
 import { teardownSession } from '../../lib/sessionLifecycle';
+import { isOpenInteraction } from '../../lib/interaction-state';
 
 /** Decode literal Unicode escape sequences (e.g. `\u2014`) that appear in text. */
 function decodeUnicodeEscapes(text: string): string {
@@ -38,7 +39,9 @@ export function QuestionCard({ message, floating }: Props) {
   const recoveryStartedRef = useRef(false);
 
   const currentQ = questions[currentIdx];
-  const isFullyResolved = message.resolved;
+  const isFullyResolved = message.resolved
+    && message.interactionState !== 'expired'
+    && message.interactionState !== 'failed';
 
   const handleToggle = useCallback((optIdx: number, multi: boolean) => {
     if (isFullyResolved) return;
@@ -91,7 +94,8 @@ export function QuestionCard({ message, floating }: Props) {
   const interactionState = message.interactionState ?? (isFullyResolved ? 'resolved' : 'pending');
   const isSending = interactionState === 'sending';
   const isFailed = interactionState === 'failed';
-  const isExpired = interactionState === 'expired';
+  const isExpired = interactionState === 'expired' || (!isFullyResolved && !isOpenInteraction(message));
+  const isClosed = isFullyResolved || isExpired;
   // Phase 4 §5.3 (S3): the card can only submit once the CLI's control_request
   // has arrived with a requestId. Until then, buttons are disabled with a
   // "loading" label. After 5s without a requestId, surface a "retry sync" hint
@@ -233,6 +237,20 @@ export function QuestionCard({ message, floating }: Props) {
     }
   }, [isFullyResolved, isSending, awaitingSdkPatch, message.id, message.permissionData, message.toolInput, resolveOwner]);
 
+  if (isExpired) {
+    return (
+      <details data-testid="closed-question" className={`${floating ? '' : 'ml-[72px]'} rounded-lg border border-border-subtle text-xs text-text-tertiary`}>
+        <summary className="cursor-pointer px-3 py-2">
+          {t('msg.questionClosed')}
+        </summary>
+        <div className="px-3 pb-3 space-y-1 text-text-secondary">
+          {questions.map((question, index) => <div key={index}>{decodeUnicodeEscapes(question.question)}</div>)}
+          {message.interactionError && <p className="text-text-tertiary">{message.interactionError}</p>}
+        </div>
+      </details>
+    );
+  }
+
   return (
     <div className={`${floating ? '' : 'ml-[72px]'} animate-scale-in ${isFullyResolved ? 'opacity-80' : ''}`}>
       <div className={`rounded-lg border overflow-hidden transition-all duration-200
@@ -240,9 +258,12 @@ export function QuestionCard({ message, floating }: Props) {
           ? 'border-border-subtle bg-bg-secondary/20'
           : 'border-l-[3px] border-l-accent border-r border-t border-b border-r-accent/15 border-t-accent/15 border-b-accent/15 bg-gradient-to-r from-accent/[0.03] to-transparent'
         }`}>
-        {isExpired && (
-          <div className="px-3 py-2 text-xs text-text-tertiary border-b border-border-subtle/50">
-            {message.interactionError || t('msg.requestCancelled')}
+        {/* Keep the question visible after reload, including unanswered history. */}
+        {isClosed && Object.keys(answeredMap).length === 0 && questions.length > 0 && (
+          <div className="px-3 py-2 space-y-1 text-xs text-text-secondary">
+            {questions.map((question, index) => (
+              <div key={index}>{decodeUnicodeEscapes(question.question)}</div>
+            ))}
           </div>
         )}
 
@@ -285,7 +306,7 @@ export function QuestionCard({ message, floating }: Props) {
         )}
 
         {/* Current question — interactive */}
-        {!isFullyResolved && currentQ && (
+        {!isClosed && currentQ && (
           <div className="px-3 py-3">
             {/* Visual progress bar for multi-question */}
             {questions.length > 1 && (

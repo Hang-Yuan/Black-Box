@@ -8,17 +8,16 @@ import rehypeSanitize, { defaultSchema } from 'rehype-sanitize';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useLightboxStore } from './ImageLightbox';
 import { useSettingsStore } from '../../stores/settingsStore';
-import { useFileStore } from '../../stores/fileStore';
 import {
   KNOWN_FILE_EXTENSIONS,
-  ancestorResolutionBases,
   parseFileReference,
   slugifyHeading,
   type ParsedFileReference,
 } from '../../stores/fileReveal';
 import { bridge } from '../../lib/tauri-bridge';
 import { useT } from '../../lib/i18n';
-import { showToast } from './Toast';
+import { FileReferenceButton } from './FileReferenceButton';
+import { expandSameNameReferences, fileReferenceCandidates, fileReferenceContext } from '../../lib/file-reference-context';
 
 /* ================================================================
    AsyncImage — loads local files via Rust base64 bridge
@@ -246,7 +245,7 @@ function wrapBareFilePaths(content: string): string {
         if (pathStart > 0 && str[pathStart - 1] === '(') return match;
         // Don't wrap if preceded by ]( (markdown link)
         const before = str.slice(Math.max(0, pathStart - 2), pathStart);
-        if (before.endsWith('](')) return match;
+        if (before.endsWith('](') || before.endsWith('(<')) return match;
         // TK-323: Only wrap if extension is a known file type, OR path starts
         // with a hidden dir (.claude/, .github/) where extension is optional
         const ext = path.split('.').pop()?.toLowerCase();
@@ -389,71 +388,15 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({ content, classN
     };
   }, []);
 
-  // Claude often emits a workspace-relative directory once, followed by bare
-  // filenames. Prepare those directory citations once for this message, like
-  // Codex's FileCitations pass, so a cached/stale cwd cannot strand every
-  // later chip in a large workspace search.
-  const contextualBases = useMemo(() => {
-    const bases: string[] = [];
-    const seen = new Set<string>();
-    const add = (value?: string) => {
-      if (!value || seen.has(value)) return;
-      seen.add(value);
-      bases.push(value);
-    };
-    for (const match of content.matchAll(/`([^`\r\n]+[/\\])`/g)) {
-      const raw = match[1].trim();
-      for (const candidateBase of [workingDirectory, resolveBase]) {
-        const reference = parseFileReference(raw, { basePath: candidateBase, explicit: true });
-        if (reference?.kind === 'folder') add(reference.path);
-      }
-    }
-    return bases;
-  }, [content, resolveBase, workingDirectory]);
-
-  const resolutionBases = useMemo(() => {
-    const bases = ancestorResolutionBases(resolveBase, workingDirectory);
-    if (workingDirectory && !bases.includes(workingDirectory)) bases.push(workingDirectory);
-    return bases;
-  }, [resolveBase, workingDirectory]);
-
-  const openReference = useCallback(async (reference: ParsedFileReference) => {
-    window.dispatchEvent(new Event('blackbox:chat-layout-will-change'));
-    useSettingsStore.getState().setSecondaryTab('files');
-    requestAnimationFrame(() => requestAnimationFrame(() => window.dispatchEvent(new Event('blackbox:chat-layout-did-change'))));
-    const rootHint = workingDirectory || useFileStore.getState().rootPath;
-    const isBare = !reference.displayPath.includes('/') && !reference.displayPath.includes('\\');
-    const candidates: ParsedFileReference[] = [];
-    const seen = new Set<string>();
-    const add = (candidate: ParsedFileReference | null) => {
-      if (!candidate) return;
-      const key = `${candidate.kind}:${candidate.path}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      candidates.push(candidate);
-    };
-
-    // Bare names inherit the closest explicit directory citations before the
-    // cached message/session roots. Path-like references retain their primary
-    // parse first, then get the same bounded recovery candidates.
-    if (!isBare) add(reference);
-    for (const candidateBase of contextualBases) {
-      add(parseFileReference(reference.raw, { basePath: candidateBase, sourcePath, explicit: true }));
-    }
-    add(reference);
-    for (const candidateBase of resolutionBases) {
-      add(parseFileReference(reference.raw, { basePath: candidateBase, sourcePath, explicit: true }));
-    }
-
-    for (const candidate of candidates) {
-      if (await useFileStore.getState().openFileReference(candidate, rootHint)) return;
-    }
-    showToast(t('files.referenceNotFound').replace('{path}', reference.displayPath), 'error');
-  }, [contextualBases, resolutionBases, sourcePath, t, workingDirectory]);
+  const contextualBases = useMemo(() => fileReferenceContext(content, resolveBase, workingDirectory),
+    [content, resolveBase, workingDirectory]);
+  const candidatesFor = useCallback((reference: ParsedFileReference) => fileReferenceCandidates(reference,
+    { contextualBases, basePath: resolveBase, workspace: workingDirectory, sourcePath }),
+    [contextualBases, resolveBase, workingDirectory, sourcePath]);
 
   // Pre-process: wrap bare file paths in backticks so `code` handler makes them clickable
   const artifactProjection = useMemo(() => sourcePath ? { markdown: content, artifacts: [] } : extractResponseArtifacts(content), [content, sourcePath]);
-  const processedContent = useMemo(() => wrapBareFilePaths(artifactProjection.markdown), [artifactProjection.markdown]);
+  const processedContent = useMemo(() => wrapBareFilePaths(expandSameNameReferences(artifactProjection.markdown)), [artifactProjection.markdown]);
 
   // Stable components object — only recreated if `t` or resolveBase changes
   const components = useMemo(() => ({
@@ -509,17 +452,15 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({ content, classN
 
       if (localReference) {
         return (
-          <button
-            type="button"
-            onClick={() => openReference(localReference)}
+          <FileReferenceButton reference={localReference}
+            candidates={candidatesFor(localReference)} rootHint={workingDirectory}
             className="text-accent hover:underline inline-flex items-center gap-1 cursor-pointer"
-            title={localReference.path}
           >
             <span className="text-[10px] leading-none" aria-hidden="true">
               {localReference.kind === 'folder' ? '📁' : '📄'}
             </span>
             {children}
-          </button>
+          </FileReferenceButton>
         );
       }
 
@@ -628,26 +569,23 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({ content, classN
       const reference = parseFileReference(text, { basePath: resolveBase, sourcePath });
       if (reference) {
         return (
-          <button
-            onClick={() => {
-              openReference(reference);
-            }}
+          <FileReferenceButton reference={reference}
+            candidates={candidatesFor(reference)} rootHint={workingDirectory}
             className="inline-flex items-center gap-1 px-2 py-0.5 mx-0.5
               bg-bg-secondary border border-accent/50 rounded-full
               text-xs text-accent font-medium cursor-pointer
               hover:bg-accent/10 hover:border-accent
               transition-all duration-150 select-none
               align-baseline leading-normal whitespace-nowrap"
-            title={reference.path}
           >
             <span className="text-[10px] leading-none">{reference.kind === 'folder' ? '📁' : '📄'}</span>
             <span className="max-w-[240px] truncate">{text}</span>
-          </button>
+          </FileReferenceButton>
         );
       }
       return <code>{children}</code>;
     },
-  }), [t, resolveBase, sourcePath, openReference]);
+  }), [t, resolveBase, sourcePath, candidatesFor, workingDirectory]);
 
   return (
     <div className={`prose prose-sm max-w-none

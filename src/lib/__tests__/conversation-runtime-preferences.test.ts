@@ -35,6 +35,7 @@ import {
 import { useProviderStore, type ApiProvider } from '../../stores/providerStore';
 import { useSessionStore } from '../../stores/sessionStore';
 import { useSettingsStore } from '../../stores/settingsStore';
+import { useChatStore } from '../../stores/chatStore';
 
 const relay: ApiProvider = {
   id: 'relay',
@@ -66,6 +67,7 @@ describe('conversation runtime preferences', () => {
 
   beforeEach(() => {
     selectThread(null);
+    useChatStore.setState({ tabs: new Map(), sessionCache: new Map() });
     mocks.persistedPreferences = {};
     mocks.loadConversationRuntimePreferences.mockReset();
     mocks.loadConversationRuntimePreferences.mockImplementation(
@@ -85,6 +87,7 @@ describe('conversation runtime preferences', () => {
       selectedModel: 'sonnet',
       auxiliaryModel: 'sonnet',
       customModelId: null,
+      sessionMode: 'bypass',
     });
   });
 
@@ -177,6 +180,7 @@ describe('conversation runtime preferences', () => {
         selectedModel: 'fable',
         auxiliaryModel: 'sonnet',
         customModelId: null,
+        sessionMode: 'bypass',
       },
     });
     expect(JSON.stringify(mocks.persistedPreferences)).not.toContain('draft_123');
@@ -201,6 +205,7 @@ describe('conversation runtime preferences', () => {
         selectedModel: 'opus',
         auxiliaryModel: 'haiku',
         customModelId: null,
+        sessionMode: 'bypass',
       },
     });
   });
@@ -253,6 +258,7 @@ describe('conversation runtime preferences', () => {
         selectedModel: 'opus',
         auxiliaryModel: 'haiku',
         customModelId: null,
+        sessionMode: 'bypass',
       },
     });
   });
@@ -283,6 +289,7 @@ describe('conversation runtime preferences', () => {
         selectedModel: 'opus',
         auxiliaryModel: 'haiku',
         customModelId: null,
+        sessionMode: 'bypass',
       },
     });
   });

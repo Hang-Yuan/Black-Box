@@ -1,4 +1,5 @@
 import { projectExecutionEvent } from '../lib/execution-state';
+import { isCompactionActive, isCompactionEvent, projectCompactionEvent } from '../lib/compaction-state';
 import { pendingMessageFiles, pendingMessagePresentation } from '../lib/user-message-content';
 import { assistantMessageSemantics, findResultTextMessage, responseContextForEvent } from '../lib/message-semantics';
 import { useCallback, useRef, type MutableRefObject } from 'react';
@@ -157,6 +158,38 @@ function addRegularPermissionCard(tabId: string, msg: any, ownerStdinId?: string
   store.setActivityStatus(tabId, { phase: 'awaiting' });
 }
 
+function registerQuestionControl(tabId: string, msg: any): void {
+  const store = useChatStore.getState();
+  const tab = store.getTab(tabId);
+  const stdinId = (msg.__stdinId as string | undefined) ?? tab?.sessionMeta.stdinId;
+  const questionId = msg.tool_use_id || 'ask_question_current';
+  const existing = tab?.messages.find((m) => m.type === 'question' && m.id === questionId)
+    ?? tab?.messages.find((m) => m.type === 'question' && !m.resolved
+      && (!msg.tool_use_id || m.id === 'ask_question_current')
+      && !m.permissionData?.requestId);
+  const newRequest = existing?.permissionData?.requestId !== msg.request_id
+    || existing?.owner?.stdinId !== stdinId;
+  const patch: Partial<ChatMessage> = {
+    permissionData: { requestId: msg.request_id, toolName: msg.tool_name,
+      input: msg.input, toolUseId: msg.tool_use_id },
+    toolInput: msg.input,
+    questions: Array.isArray(msg.input?.questions) && msg.input.questions.length
+      ? msg.input.questions : existing?.questions ?? [],
+    owner: stdinId ? { tabId, stdinId } : undefined,
+    ...(newRequest ? { resolved: false, interactionState: 'pending',
+      interactionError: undefined, toolCompleted: false } : {}),
+  };
+  clearLivePartialText(tabId, stdinId);
+  if (existing) store.updateMessage(tabId, existing.id, patch);
+  else store.addMessage(tabId, {
+    id: questionId, role: 'assistant', type: 'question', content: '',
+    toolName: 'AskUserQuestion', timestamp: Date.now(), ...patch,
+  });
+  if (newRequest || (!existing?.resolved && existing?.interactionState === 'pending')) {
+    store.setActivityStatus(tabId, { phase: 'awaiting' });
+  }
+}
+
 function expireSdkControlRequest(tabId: string, msg: any): void {
   const requestId = typeof msg.request_id === 'string' ? msg.request_id : '';
   if (!requestId) return;
@@ -168,7 +201,7 @@ function expireSdkControlRequest(tabId: string, msg: any): void {
   for (const message of tab?.messages ?? []) {
     if (message.permissionData?.requestId !== requestId || message.resolved) continue;
     store.updateMessage(tabId, message.id, {
-      resolved: true,
+      resolved: false,
       interactionState: 'expired',
       interactionError: reason,
     });
@@ -1316,9 +1349,10 @@ function recordRuntimeCommandInventory(msg: any, sessionCwd?: string): void {
 }
 
 function recordApiRetry(tabId: string, msg: any): void {
+  const compacting = isCompactionActive(useChatStore.getState().getTab(tabId)?.sessionMeta.compaction);
   useChatStore.getState().setSessionMeta(tabId, {
     apiRetry: buildApiRetryStatus(msg),
-    lastProgressAt: Date.now(),
+    ...(compacting ? {} : { lastProgressAt: Date.now() }),
   });
 }
 
@@ -1373,7 +1407,22 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
       useChatStore.getState().setSessionMeta(tabId, { turnCwd });
     }
     if (execution.duplicate) return false;
+    if (execution.stale && isCompactionEvent(msg)) return false;
     useChatStore.getState().setSessionMeta(tabId, execution.next);
+    const compact = execution.stale
+      ? { state: tab?.sessionMeta.compaction, progress: false, failed: false }
+      : projectCompactionEvent(tab?.sessionMeta.compaction, msg, now);
+    if (compact.state !== tab?.sessionMeta.compaction) {
+      useChatStore.getState().setSessionMeta(tabId, { compaction: compact.state });
+    }
+    if (compact.failed) {
+      const detail = typeof msg.compact_error === 'string' && msg.compact_error.trim()
+        ? formatErrorForUser(msg.compact_error) : t('chat.compactFailureUnknown');
+      useChatStore.getState().addMessage(tabId, {
+        id: generateMessageId(), role: 'system', type: 'text', presentation: 'diagnostic',
+        content: `${t('chat.compactFailed')}: ${detail}`, isApiErrorMessage: true, timestamp: now,
+      });
+    }
     if (!execution.progress && msg.type === 'assistant' && msg.__executionId) {
       applyLateAssistantSupplement(tabId, msg);
       return false;
@@ -1385,8 +1434,12 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
     if (execution.progress && tab && !tab.sessionMeta.teardownReason && tab.sessionStatus !== 'stopping') {
       if (tab.sessionStatus !== 'running') useChatStore.getState().setSessionStatus(tabId, 'running');
     }
-    if (msg.type === 'system' && msg.subtype === 'compact_boundary') {
-      useChatStore.getState().setSessionMeta(tabId, { contextInputTokens: 0, contextOutputTokens: 0 });
+    if (msg.type === 'system' && msg.subtype === 'compact_boundary' && !msg.parent_tool_use_id) {
+      const postTokens = msg.compact_metadata?.post_tokens ?? msg.compactMetadata?.postTokens;
+      useChatStore.getState().setSessionMeta(tabId, {
+        contextInputTokens: typeof postTokens === 'number' && Number.isFinite(postTokens) && postTokens >= 0 ? postTokens : undefined,
+        contextOutputTokens: 0,
+      });
     }
     if (execution.progress && !msg.parent_tool_use_id) {
       const event = msg.type === 'stream_event' ? msg.event : msg;
@@ -1400,6 +1453,11 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
     }
     // Terminal receipts and late final supplements do not count as new work.
     if (!execution.progress && msg.type !== 'system') return true;
+    // Native compact emits a heartbeat every 30 seconds. Repeated status,
+    // hooks and retry banners must not disguise a summary with no new output.
+    if (!compact.progress && !execution.progress && (
+      isCompactionEvent(msg) || (isCompactionActive(compact.state) && msg.type === 'system')
+    )) return true;
     const shouldClearApiRetry = shouldClearApiRetryForEvent(msg);
     if (isHighFrequencyDelta && now - last < 250 && !(shouldClearApiRetry && tab?.sessionMeta.apiRetry)) return true;
     lastProgressWriteRef.current[tabId] = now;
@@ -1495,46 +1553,8 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
           store.setActivityStatus(tabId, { phase: 'awaiting' });
           return;
         }
-        // AskUserQuestion: add question card to tab
         if (msg.tool_name === 'AskUserQuestion') {
-          const bgTab = store.getTab(tabId);
-          const questionId = msg.tool_use_id || 'ask_question_current';
-          const existing = bgTab?.messages.find((m) => m.id === questionId && m.type === 'question')
-            || bgTab?.messages.find((m) => m.type === 'question' && !m.resolved && m.toolName === 'AskUserQuestion');
-          const ownerStdinId = (msg.__stdinId as string | undefined)
-            ?? bgTab?.sessionMeta.stdinId;
-          clearLivePartialText(tabId, ownerStdinId);
-          if (existing) {
-            store.updateMessage(tabId, existing.id, {
-              permissionData: {
-                requestId: msg.request_id,
-                toolName: msg.tool_name,
-                input: msg.input,
-                toolUseId: msg.tool_use_id,
-              },
-              toolInput: msg.input,
-              owner: existing.owner
-                ?? (ownerStdinId ? { tabId, stdinId: ownerStdinId } : undefined),
-            });
-            return;
-          }
-          const questions = msg.input?.questions;
-          store.addMessage(tabId, {
-            id: questionId,
-            role: 'assistant', type: 'question',
-            content: '', toolName: 'AskUserQuestion',
-            toolInput: msg.input,
-            questions: Array.isArray(questions) ? questions : [],
-            resolved: false, timestamp: Date.now(),
-            permissionData: {
-              requestId: msg.request_id,
-              toolName: msg.tool_name,
-              input: msg.input,
-              toolUseId: msg.tool_use_id,
-            },
-            owner: ownerStdinId ? { tabId, stdinId: ownerStdinId } : undefined,
-          });
-          store.setActivityStatus(tabId, { phase: 'awaiting' });
+          registerQuestionControl(tabId, msg);
           return;
         }
         // Regular permission: exact rules approved for this same live stdin can
@@ -1831,7 +1851,15 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
               const bgExisting = bgSnap?.messages.find(
                 (m) => m.id === bgQuestionId && m.type === 'question',
               );
-              if (bgExisting) break;
+              if (bgExisting) {
+                if (Array.isArray(questions) && questions.length) {
+                  store.updateMessage(tabId, bgExisting.id, { questions, toolInput: block.input });
+                }
+                if (!bgExisting.resolved && bgExisting.interactionState !== 'expired') {
+                  store.setActivityStatus(tabId, { phase: 'awaiting' });
+                }
+                break;
+              }
 
               const bgOwnerStdinId = (msg.__stdinId as string | undefined)
                 ?? bgSnap?.sessionMeta.stdinId;
@@ -2044,9 +2072,10 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
             ...(safeResult ? { toolResultContent: safeResult } : {}),
           };
           if (parentMsg?.toolName === 'AskUserQuestion') {
+            bgUpdates.resolved = msg.is_error !== true;
+            bgUpdates.interactionState = msg.is_error ? 'expired' : 'resolved';
             if (parentMsg.type !== 'question') {
               bgUpdates.type = 'question';
-              bgUpdates.resolved = false;
             }
             if (!parentMsg.questions || parentMsg.questions.length === 0) {
               const qs = parentMsg.toolInput?.questions;
@@ -2597,64 +2626,8 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
         return;
       }
 
-      // AskUserQuestion: create QuestionCard instead of PermissionCard.
-      // User answers are sent back via respondPermission(updatedInput) — NOT sendStdin.
       if (msg.tool_name === 'AskUserQuestion') {
-        const chatStore = useChatStore.getState();
-        const messages = chatStore.getTab(tabId)?.messages ?? [];
-        const questionId = msg.tool_use_id || 'ask_question_current';
-        // Search by exact ID first, then fall back to any unresolved AskUserQuestion.
-        // This handles the race condition where the assistant message arrives first
-        // with block.id (e.g. "toolu_01abc") and the control_request arrives later
-        // with a different or missing tool_use_id.
-        const existing = messages.find((m) => m.id === questionId && m.type === 'question')
-          || messages.find((m) => m.type === 'question' && !m.resolved && m.toolName === 'AskUserQuestion');
-        if (existing) {
-          // Patch permissionData so QuestionCard uses respondPermission (SDK path)
-          // instead of sendStdin (legacy path). Always update — even if permissionData
-          // exists — because a new control_request supersedes a stale one.
-          const existingOwnerStdin = (msg.__stdinId as string | undefined)
-            ?? chatStore.getTab(tabId)?.sessionMeta.stdinId;
-          clearLivePartialText(tabId, existingOwnerStdin);
-          chatStore.updateMessage(tabId, existing.id, {
-            permissionData: {
-              requestId: msg.request_id,
-              toolName: msg.tool_name,
-              input: msg.input,
-              toolUseId: msg.tool_use_id,
-            },
-            toolInput: msg.input,
-            owner: existing.owner
-              ?? (existingOwnerStdin ? { tabId, stdinId: existingOwnerStdin } : undefined),
-          });
-          return;
-        }
-        const questions = msg.input?.questions;
-        // Phase 4 §5.3 (S3): stamp the owning tab/stdin so the card's answer
-        // handler can use the spawning context instead of getActiveTabState().
-        const ownerStdinId = (msg.__stdinId as string | undefined)
-          ?? chatStore.getTab(tabId)?.sessionMeta.stdinId;
-        clearLivePartialText(tabId, ownerStdinId);
-        chatStore.addMessage(tabId, {
-          id: questionId,
-          role: 'assistant',
-          type: 'question',
-          content: '',
-          toolName: 'AskUserQuestion',
-          toolInput: msg.input,
-          questions: Array.isArray(questions) ? questions : [],
-          resolved: false,
-          timestamp: Date.now(),
-          // Attach permission data so QuestionCard uses respondPermission instead of sendStdin
-          permissionData: {
-            requestId: msg.request_id,
-            toolName: msg.tool_name,
-            input: msg.input,
-            toolUseId: msg.tool_use_id,
-          },
-          owner: ownerStdinId ? { tabId, stdinId: ownerStdinId } : undefined,
-        });
-        chatStore.setActivityStatus(tabId, { phase: 'awaiting' });
+        registerQuestionControl(tabId, msg);
         return;
       }
 
@@ -2945,7 +2918,8 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
           msg.subtype === 'hook_response' ||
           msg.subtype === 'status'
         ) {
-          // Hook lifecycle + status events — silently ignore (no UI for these in TC)
+          // Compaction status is projected by markStreamProgress for both tabs.
+          // Other hook/status metadata has no separate message bubble.
         } else {
           // FI-3: Log unknown subtypes so we know what we're missing
           console.warn('[BLACKBOX] Unhandled system subtype:', msg.subtype, msg);
@@ -3153,11 +3127,15 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
               const existingQuestion = currentMessages.find(
                 (m) => m.id === questionId && m.type === 'question',
               ) || currentMessages.find(
-                (m) => m.type === 'question' && !m.resolved && m.toolName === 'AskUserQuestion',
+                (m) => m.type === 'question' && !m.resolved && m.id === 'ask_question_current',
               );
               if (existingQuestion) {
-                // Already exists — just ensure awaiting state if unresolved
-                if (!existingQuestion.resolved) {
+                if (Array.isArray(block.input?.questions) && block.input.questions.length) {
+                  useChatStore.getState().updateMessage(tabId, existingQuestion.id, {
+                    questions: block.input.questions, toolInput: block.input,
+                  });
+                }
+                if (!existingQuestion.resolved && existingQuestion.interactionState !== 'expired') {
                   setActivityStatus({ phase: 'awaiting' });
                 }
                 break;
@@ -3481,9 +3459,10 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
             // Backfill: if parent is AskUserQuestion created with empty questions
             // (due to streaming), or was mis-typed as tool_use, fix it now.
             if (parentMsg.toolName === 'AskUserQuestion') {
+              updates.resolved = msg.is_error !== true;
+              updates.interactionState = msg.is_error ? 'expired' : 'resolved';
               if (parentMsg.type !== 'question') {
                 updates.type = 'question';
-                updates.resolved = false;
               }
               if (!parentMsg.questions || parentMsg.questions.length === 0) {
                 // Try to extract questions from toolInput (may have been populated

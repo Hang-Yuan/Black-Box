@@ -107,6 +107,8 @@ struct ConversationRuntimePreference {
     /// Native-only exact model override from ANTHROPIC_CUSTOM_MODEL_OPTION.
     #[serde(default)]
     custom_model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_mode: Option<String>,
 }
 
 fn default_conversation_auxiliary_model() -> String {
@@ -407,6 +409,9 @@ fn normalize_conversation_runtime_preferences(
             ) {
                 preference.auxiliary_model = default_conversation_auxiliary_model();
             }
+            preference.session_mode = preference.session_mode.filter(|mode| {
+                matches!(mode.as_str(), "ask" | "code" | "plan" | "auto" | "bypass")
+            });
 
             preference.provider_id = preference.provider_id.and_then(|provider_id| {
                 let provider_id = provider_id.trim().to_string();
@@ -2082,6 +2087,28 @@ mod tests {
         let encoded = serde_json::to_string(&authority(temp.path())).unwrap();
         assert!(!encoded.contains("apiKey"));
         assert!(!encoded.contains("credential"));
+    }
+
+    #[test]
+    fn conversation_permission_modes_survive_restart_and_legacy_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        for mode in ["bypass", "ask", "plan", "code", "auto"] {
+            save_conversation_runtime_preferences_in(temp.path(), json!({
+                FIRST: { "providerId": "relay", "selectedModel": "opus", "sessionMode": mode },
+                SECOND: { "providerId": "relay", "selectedModel": "haiku" }
+            })).unwrap();
+            let loaded = load_conversation_runtime_preferences_in(temp.path()).unwrap();
+            assert_eq!(loaded[FIRST]["sessionMode"], mode);
+            assert!(loaded[SECOND].get("sessionMode").is_none());
+            // A second authority read is independent of the first deserialized value.
+            assert_eq!(authority(temp.path()).conversation_runtime_preferences[FIRST].session_mode.as_deref(), Some(mode));
+        }
+        save_conversation_runtime_preferences_in(temp.path(), json!({
+            FIRST: { "providerId": "relay", "selectedModel": "opus", "sessionMode": "unknown" }
+        })).unwrap();
+        let loaded = load_conversation_runtime_preferences_in(temp.path()).unwrap();
+        assert!(loaded[FIRST].get("sessionMode").is_none());
+        assert_eq!(loaded[FIRST]["selectedModel"], "opus");
     }
 
     #[test]

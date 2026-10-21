@@ -5,6 +5,8 @@
 //! hosted by the desktop app, matching Codex's documented app-running model.
 
 pub mod recovery;
+mod run_contract;
+mod stream_activity;
 
 use chrono::{Datelike, Duration as ChronoDuration, Local, TimeZone, Timelike, Utc, Weekday};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -22,7 +24,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, watch};
 
 const ACTIVE: &str = "ACTIVE";
 const PAUSED: &str = "PAUSED";
@@ -41,7 +43,7 @@ const MAX_WORKTREE_RETENTION_LIMIT: u32 = 100;
 const DEFAULT_AUTOMATION_INACTIVITY_TIMEOUT_SECS: u64 = 15 * 60;
 const DEFAULT_AUTOMATION_PIPE_DRAIN_TIMEOUT_SECS: u64 = 5;
 static SCHEDULER_STARTED: AtomicBool = AtomicBool::new(false);
-static RUN_CANCELLATIONS: OnceLock<Mutex<HashMap<String, oneshot::Sender<()>>>> = OnceLock::new();
+static RUN_CANCELLATIONS: OnceLock<Mutex<HashMap<String, watch::Sender<bool>>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -418,6 +420,80 @@ struct AutomationExecutionError {
     trace: Vec<AutomationTraceEvent>,
     output: String,
     recoverable_stall: bool,
+    recoverable_turn_limit: bool,
+}
+
+/// One lifetime for the whole run, including recovery and completion review.
+/// A cancellation remains latched between child processes; neither a compact
+/// nor a resume grants a new explicitly configured deadline or task-turn budget.
+/// Productive runs have no default wall-clock cutoff.
+struct AutomationRunControl {
+    run_id: String,
+    deadline: Option<tokio::time::Instant>,
+    cancel: watch::Receiver<bool>,
+    contract: Option<run_contract::RunContract>,
+    remaining_turns: u64,
+    stall_recoveries: usize,
+    turn_recoveries: usize,
+}
+
+impl AutomationRunControl {
+    fn new(run_id: &str) -> Result<Self, String> {
+        Self::with_timeout(run_id, automation_timeout())
+    }
+
+    fn with_timeout(run_id: &str, timeout: Option<Duration>) -> Result<Self, String> {
+        let deadline = timeout
+            .map(|duration| {
+                tokio::time::Instant::now()
+                    .checked_add(duration)
+                    .ok_or_else(|| "Configured automation timeout is too large".to_string())
+            })
+            .transpose()?;
+        let (sender, cancel) = watch::channel(false);
+        let mut registry = run_cancellations()
+            .lock()
+            .map_err(|_| "Automation cancellation registry is unavailable".to_string())?;
+        if registry.contains_key(run_id) {
+            return Err("Automation run already has a cancellation handle".into());
+        }
+        registry.insert(run_id.to_string(), sender);
+        Ok(Self {
+            run_id: run_id.to_string(),
+            deadline,
+            cancel,
+            contract: None,
+            remaining_turns: 720,
+            stall_recoveries: 0,
+            turn_recoveries: 0,
+        })
+    }
+
+    fn remaining_time(&self) -> Result<Option<Duration>, AutomationExecutionError> {
+        if *self.cancel.borrow() {
+            return Err(AutomationExecutionError::new(
+                "Automation cancelled by user",
+            ));
+        }
+        let Some(deadline) = self.deadline else {
+            return Ok(None);
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(AutomationExecutionError::new(
+                "Automation total time limit reached",
+            ));
+        }
+        Ok(Some(remaining))
+    }
+}
+
+impl Drop for AutomationRunControl {
+    fn drop(&mut self) {
+        if let Ok(mut registry) = run_cancellations().lock() {
+            registry.remove(&self.run_id);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -438,6 +514,7 @@ impl AutomationExecutionError {
             trace: Vec::new(),
             output: String::new(),
             recoverable_stall: false,
+            recoverable_turn_limit: false,
         }
     }
 }
@@ -463,17 +540,35 @@ fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 
-fn run_cancellations() -> &'static Mutex<HashMap<String, oneshot::Sender<()>>> {
+fn run_cancellations() -> &'static Mutex<HashMap<String, watch::Sender<bool>>> {
     RUN_CANCELLATIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn automation_timeout() -> Duration {
-    let seconds = std::env::var("BLACKBOX_AUTOMATION_TIMEOUT_SECS")
-        .ok()
+fn configured_automation_timeout(value: Option<&str>) -> Option<Duration> {
+    value
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value > 0)
-        .unwrap_or(4 * 60 * 60);
-    Duration::from_secs(seconds)
+        .map(Duration::from_secs)
+}
+
+fn automation_timeout() -> Option<Duration> {
+    // An explicit operator/test override remains available. Unset or zero
+    // means no total deadline; inactivity, cancellation and turn budgets remain.
+    configured_automation_timeout(
+        std::env::var("BLACKBOX_AUTOMATION_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+async fn wait_for_automation_deadline(timeout: Option<Duration>) -> Duration {
+    match timeout {
+        Some(duration) => {
+            tokio::time::sleep(duration).await;
+            duration
+        }
+        None => std::future::pending().await,
+    }
 }
 
 fn automation_inactivity_timeout() -> Duration {
@@ -551,7 +646,7 @@ impl AutomationWaitFailure {
                 format!("Automation timed out after {} seconds", duration.as_secs())
             }
             Self::Inactive(duration) => format!(
-                "Automation produced no stream activity for {} seconds; the unresponsive Claude CLI was stopped for same-session recovery",
+                "Automation produced no work or summary-output progress for {} seconds; the unresponsive Claude CLI was stopped for same-session recovery",
                 duration.as_secs()
             ),
         }
@@ -564,29 +659,33 @@ impl AutomationWaitFailure {
 
 async fn wait_for_automation_child(
     child: &mut tokio::process::Child,
-    mut cancel_receiver: oneshot::Receiver<()>,
+    mut cancel_receiver: watch::Receiver<bool>,
     mut activity_receiver: mpsc::Receiver<()>,
-    total_timeout: Duration,
+    total_timeout: Option<Duration>,
     inactivity_timeout: Duration,
 ) -> Result<std::process::ExitStatus, AutomationWaitFailure> {
-    let total_deadline = tokio::time::sleep(total_timeout);
+    let total_deadline = wait_for_automation_deadline(total_timeout);
     let inactivity_deadline = tokio::time::sleep(inactivity_timeout);
     tokio::pin!(total_deadline);
     tokio::pin!(inactivity_deadline);
     let mut activity_channel_open = true;
 
     loop {
+        if *cancel_receiver.borrow() {
+            stop_automation_child(child).await;
+            return Err(AutomationWaitFailure::Cancelled);
+        }
         tokio::select! {
             result = child.wait() => {
                 return result.map_err(|error| AutomationWaitFailure::Process(error.to_string()));
             }
-            _ = &mut cancel_receiver => {
+            _ = cancel_receiver.changed() => {
                 stop_automation_child(child).await;
                 return Err(AutomationWaitFailure::Cancelled);
             }
-            _ = &mut total_deadline => {
+            elapsed_limit = &mut total_deadline => {
                 stop_automation_child(child).await;
-                return Err(AutomationWaitFailure::TimedOut(total_timeout));
+                return Err(AutomationWaitFailure::TimedOut(elapsed_limit));
             }
             activity = activity_receiver.recv(), if activity_channel_open => {
                 if activity.is_some() {
@@ -3363,6 +3462,7 @@ fn automation_prompt(
 
 const AUTOMATION_COMPLETION_RECOVERY_LIMIT: usize = 3;
 const AUTOMATION_STALL_RECOVERY_LIMIT: usize = 2;
+const AUTOMATION_TURN_RECOVERY_LIMIT: usize = 2;
 
 fn automation_completion_recovery_prompt(
     definition: &AutomationDefinition,
@@ -3377,11 +3477,22 @@ fn automation_completion_recovery_prompt(
 
 fn automation_stall_recovery_prompt(definition: &AutomationDefinition, attempt: usize) -> String {
     format!(
-        "<automation_stall_recovery>\nBlack Box stopped the previous Claude CLI invocation after {idle_seconds} seconds without a stream event. Recovery attempt {attempt}/{limit}. Resume the SAME durable session for automation {id}. Treat unresolved tool calls from the interrupted invocation as indeterminate: inspect durable receipts and filesystem state before acting, preserve completed work, and do not blindly relaunch the same stalled Agent call. Prefer bounded direct reads or local commands when they can recover the missing evidence. Finish the remaining work and write a self-contained user-facing completion report before exactly one final directive: ::inbox-item{{title=\"short title\" summary=\"short factual summary\"}}, ::automation-needs-attention{{title=\"short title\" summary=\"short factual next action\"}}, or ::automation-failed{{summary=\"short factual reason\"}}. If state cannot be established safely, fail visibly instead of waiting indefinitely.\n</automation_stall_recovery>",
+        "<automation_stall_recovery>\nBlack Box stopped the previous Claude CLI invocation after {idle_seconds} seconds without new work or summary output. Repeated compaction liveness heartbeats do not count as progress. Recovery attempt {attempt}/{limit}. Resume the SAME durable session for automation {id}. Treat unresolved tool calls from the interrupted invocation as indeterminate: inspect durable receipts and filesystem state before acting, preserve completed work, and do not blindly relaunch the same stalled Agent call. Prefer bounded direct reads or local commands when they can recover the missing evidence. Finish the remaining work and write a self-contained user-facing completion report before exactly one final directive: ::inbox-item{{title=\"short title\" summary=\"short factual summary\"}}, ::automation-needs-attention{{title=\"short title\" summary=\"short factual next action\"}}, or ::automation-failed{{summary=\"short factual reason\"}}. If state cannot be established safely, fail visibly instead of waiting indefinitely.\n</automation_stall_recovery>",
         idle_seconds = automation_inactivity_timeout().as_secs(),
         id = definition.id,
         limit = AUTOMATION_STALL_RECOVERY_LIMIT,
     )
+}
+
+fn root_terminal_result(stdout: &str) -> Option<Value> {
+    stdout
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| {
+            event.get("type").and_then(Value::as_str) == Some("result")
+                && event.get("parent_tool_use_id").is_none_or(Value::is_null)
+        })
 }
 
 fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, AutomationExecutionError> {
@@ -3410,7 +3521,9 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
     let mut agent_kinds = HashMap::<String, String>::new();
     let mut final_output = None;
     let mut final_error = None;
+    let mut recoverable_turn_limit = false;
     let mut last_api_error = None;
+    let mut last_compact_error = None;
     let mut session_id = None;
     let mut last_main_assistant_event = None;
     let mut last_agent_completion_event = None;
@@ -3613,6 +3726,20 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
             }
             Some("system") => {
                 let subtype = event.get("subtype").and_then(Value::as_str).unwrap_or("");
+                if subtype == "status" && event["parent_tool_use_id"].is_null() {
+                    match event["compact_result"].as_str() {
+                        Some("failed") => {
+                            last_compact_error = Some(format!(
+                                "Context compaction failed: {}",
+                                event_string(&event, &["compact_error"]).unwrap_or_else(|| {
+                                    "CLI did not provide error details".to_string()
+                                })
+                            ));
+                        }
+                        Some("success") => last_compact_error = None,
+                        _ => {}
+                    }
+                }
                 if subtype == "task_started" || subtype == "task_notification" {
                     let parent_tool_use_id = event_string(&event, &["tool_use_id"]);
                     let is_agent_lifecycle = parent_tool_use_id
@@ -3741,6 +3868,8 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
                 {
+                    recoverable_turn_limit =
+                        event.get("subtype").and_then(Value::as_str) == Some("error_max_turns");
                     let errors = event
                         .get("errors")
                         .and_then(Value::as_array)
@@ -3757,13 +3886,22 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
                         result
                     } else {
                         errors
+                            .or_else(|| last_compact_error.clone())
                             .or_else(|| last_api_error.clone())
-                            .unwrap_or_else(|| "Claude reported an error".to_string())
+                            .unwrap_or_else(|| {
+                                if recoverable_turn_limit {
+                                    "Claude reached the per-invocation turn limit".to_string()
+                                } else {
+                                    "Claude reported an error".to_string()
+                                }
+                            })
                     });
                 } else {
                     final_output = Some(result);
                     final_error = None;
                     last_api_error = None;
+                    last_compact_error = None;
+                    recoverable_turn_limit = false;
                 }
             }
             _ => {}
@@ -3776,6 +3914,7 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
             trace,
             output: String::new(),
             recoverable_stall: false,
+            recoverable_turn_limit,
         });
     }
     match final_output {
@@ -3787,11 +3926,13 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
             last_agent_completion_event,
         }),
         None => Err(AutomationExecutionError {
-            message: last_api_error
+            message: last_compact_error
+                .or(last_api_error)
                 .unwrap_or_else(|| "Claude stream ended without a result event".to_string()),
             trace,
             output: String::new(),
             recoverable_stall: false,
+            recoverable_turn_limit: false,
         }),
     }
 }
@@ -3842,15 +3983,33 @@ async fn invoke_claude(
     execution_cwd: &Path,
     session_target: &AutomationSessionTarget,
     prompt_override: Option<&str>,
+    control: &mut AutomationRunControl,
+    review_only: bool,
 ) -> Result<AutomationExecution, AutomationExecutionError> {
+    let _ = control.remaining_time()?;
+    if !review_only && control.remaining_turns == 0 {
+        return Err(AutomationExecutionError::new(
+            "Scheduled task exhausted its total 720-turn budget",
+        ));
+    }
+    let max_turns = if review_only {
+        1
+    } else {
+        control.remaining_turns.min(240)
+    };
     // Scheduled runs use the exact SDK execution kernel selected for ordinary
     // conversations. A second PATH resolver can silently launch another
     // Claude build with different protocol capabilities.
     let claude_bin = crate::resolve_claude_sdk_runtime()
         .map_err(AutomationExecutionError::new)?
-        .path;
-    let (provider_id, model, _auxiliary_model, auxiliary_model_tier) =
+        .execution_path;
+    let (provider_id, task_model, auxiliary_model, auxiliary_model_tier) =
         resolve_provider_and_models(definition)?;
+    let model = if review_only {
+        auxiliary_model
+    } else {
+        task_model
+    };
     let provider_id = provider_id.ok_or_else(|| {
         AutomationExecutionError::new(
             "Scheduled tasks require a credentialed default API in Default system configuration",
@@ -3893,10 +4052,32 @@ async fn invoke_claude(
         "--no-chrome".to_string(),
         "--strict-mcp-config".to_string(),
         "--tools".to_string(),
-        "default".to_string(),
+        if review_only {
+            String::new()
+        } else {
+            "default".to_string()
+        },
         "--max-turns".to_string(),
-        "240".to_string(),
+        max_turns.to_string(),
     ];
+    if review_only {
+        args.extend([
+            "--bare".to_string(),
+            "--disable-slash-commands".to_string(),
+            "--no-session-persistence".to_string(),
+            "--setting-sources".to_string(), String::new(),
+            "--system-prompt".to_string(),
+            "You check final report coverage against an original task. No tools, task execution or follow-up questions. Return only the requested JSON verdict.".to_string(),
+        ]);
+        provider_env.insert(
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS".to_string(),
+            "2048".to_string(),
+        );
+    } else if let Some(contract) = &control.contract {
+        // Native compaction rebuilds messages, not this launch's system prompt.
+        // Reuse this exact frozen request for every same-session invocation.
+        args.extend(["--append-system-prompt".to_string(), contract.anchor()]);
+    }
     for path in &additional_write_paths {
         args.push("--add-dir".to_string());
         args.push(path.to_string_lossy().to_string());
@@ -3913,7 +4094,7 @@ async fn invoke_claude(
         "CLAUDE_CODE_SUBAGENT_MODEL".to_string(),
         auxiliary_model_tier.clone(),
     );
-    if definition.agent_teams_enabled {
+    if definition.agent_teams_enabled && !review_only {
         crate::ensure_agent_teams_supported(&claude_bin, &crate::build_enriched_path()).await?;
         args.push("--teammate-mode".to_string());
         args.push("in-process".to_string());
@@ -3939,7 +4120,11 @@ async fn invoke_claude(
         .as_deref()
         .map(Path::new)
         .unwrap_or(execution_cwd);
-    let mcp_scratch_path = crate::build_mcp_scratch_config(&mcp_scratch_id, mcp_cwd);
+    let mcp_scratch_path = if review_only {
+        None
+    } else {
+        crate::build_mcp_scratch_config(&mcp_scratch_id, mcp_cwd)
+    };
     if let Some(ref scratch) = mcp_scratch_path {
         args.push("--mcp-config".to_string());
         args.push(scratch.to_string_lossy().to_string());
@@ -3971,8 +4156,10 @@ async fn invoke_claude(
     if let Some(ref scratch) = mcp_scratch_path {
         allowed_tools.extend(mcp_permission_rules(scratch));
     }
-    args.push("--allowedTools".to_string());
-    args.push(allowed_tools.join(","));
+    if !review_only {
+        args.push("--allowedTools".to_string());
+        args.push(allowed_tools.join(","));
+    }
     let security_settings_path = match build_automation_security_settings(
         run_id,
         &auxiliary_model_tier,
@@ -3985,7 +4172,11 @@ async fn invoke_claude(
         }
     };
     args.push("--settings".to_string());
-    args.push(security_settings_path.to_string_lossy().to_string());
+    args.push(if review_only {
+        r#"{"disableAllHooks":true,"autoMemoryEnabled":false}"#.to_string()
+    } else {
+        security_settings_path.to_string_lossy().to_string()
+    });
 
     let env_config = crate::env_manager::ClaudeEnvConfig {
         auth_mode: crate::env_manager::AuthMode::ThirdParty,
@@ -4027,6 +4218,7 @@ async fn invoke_claude(
     let (stdout_activity_sender, stdout_activity_receiver) = mpsc::channel(1);
     let mut stdout_task = tokio::spawn(async move {
         let mut bytes = Vec::new();
+        let mut activity = stream_activity::StreamActivity::default();
         if let Some(ref mut reader) = stdout_reader {
             let mut buffer = [0_u8; 16 * 1024];
             loop {
@@ -4035,7 +4227,9 @@ async fn invoke_claude(
                     break;
                 }
                 bytes.extend_from_slice(&buffer[..read]);
-                let _ = stdout_activity_sender.try_send(());
+                if activity.observe(&bytes) {
+                    let _ = stdout_activity_sender.try_send(());
+                }
             }
         }
         Ok::<Vec<u8>, std::io::Error>(bytes)
@@ -4047,39 +4241,16 @@ async fn invoke_claude(
         }
         Ok::<Vec<u8>, std::io::Error>(bytes)
     });
-    let (cancel_sender, cancel_receiver) = oneshot::channel();
-    let registry_ready = run_cancellations()
-        .lock()
-        .map(|mut registry| {
-            if registry.contains_key(run_id) {
-                false
-            } else {
-                registry.insert(run_id.to_string(), cancel_sender);
-                true
-            }
-        })
-        .unwrap_or(false);
-    if !registry_ready {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        crate::cleanup_mcp_scratch_config(&mcp_scratch_id);
-        cleanup_automation_security_settings(&security_settings_path);
-        return Err(AutomationExecutionError::new(
-            "Cannot register automation cancellation handle",
-        ));
-    }
-
     let wait_result = wait_for_automation_child(
         &mut child,
-        cancel_receiver,
+        control.cancel.clone(),
         stdout_activity_receiver,
-        automation_timeout(),
+        control
+            .deadline
+            .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now())),
         automation_inactivity_timeout(),
     )
     .await;
-    if let Ok(mut registry) = run_cancellations().lock() {
-        registry.remove(run_id);
-    }
     let pipe_drain_timeout = Duration::from_secs(DEFAULT_AUTOMATION_PIPE_DRAIN_TIMEOUT_SECS);
     let (stdout, stderr) = tokio::join!(
         collect_automation_pipe(&mut stdout_task, pipe_drain_timeout),
@@ -4089,7 +4260,33 @@ async fn invoke_claude(
     cleanup_automation_security_settings(&security_settings_path);
     let stdout = String::from_utf8_lossy(&stdout).to_string();
     let stderr = String::from_utf8_lossy(&stderr).to_string();
-    let parsed = parse_stream_execution(&stdout);
+    let terminal = root_terminal_result(&stdout);
+    if !review_only {
+        // Without a trustworthy count (e.g. killed during compact), charge the
+        // full invocation allowance instead of allowing unbounded retries.
+        let used = terminal
+            .as_ref()
+            .and_then(|event| event.get("num_turns"))
+            .and_then(Value::as_u64)
+            .unwrap_or(max_turns)
+            .max(1)
+            .min(max_turns);
+        control.remaining_turns = control.remaining_turns.saturating_sub(used);
+    }
+    let mut parsed = parse_stream_execution(&stdout);
+    if let Err(error) = &mut parsed {
+        if error.recoverable_turn_limit
+            && terminal
+                .as_ref()
+                .and_then(|event| event.get("session_id"))
+                .and_then(Value::as_str)
+                != Some(session_target.session_id.as_str())
+        {
+            error.recoverable_turn_limit = false;
+            error.message =
+                "Turn-limit result did not verify this run's durable session".to_string();
+        }
+    }
     let status = match wait_result {
         Ok(status) => status,
         Err(failure) => {
@@ -4102,6 +4299,7 @@ async fn invoke_claude(
                 trace,
                 output,
                 recoverable_stall: failure.is_recoverable_stall(),
+                recoverable_turn_limit: false,
             });
         }
     };
@@ -4119,6 +4317,7 @@ async fn invoke_claude(
             trace: execution.trace,
             output: execution.output,
             recoverable_stall: false,
+            recoverable_turn_limit: false,
         });
     }
     Ok(execution)
@@ -4159,6 +4358,7 @@ fn automation_exit_error(
         trace,
         output,
         recoverable_stall: false,
+        recoverable_turn_limit: false,
     }
 }
 
@@ -4315,11 +4515,13 @@ fn merge_automation_executions(
         .or(first.last_agent_completion_event);
     first.trace.extend(continuation.trace);
     AutomationExecution {
-        output: format!(
-            "{}\n\n{}",
-            first.output.trim_end(),
-            continuation.output.trim_start()
-        ),
+        // Only the latest answer is a completion candidate. Earlier claims
+        // cannot fill omissions in the answer the user actually receives.
+        output: if continuation.output.trim().is_empty() {
+            first.output
+        } else {
+            continuation.output
+        },
         trace: first.trace,
         session_id: continuation.session_id.or(first.session_id),
         last_main_assistant_event,
@@ -4359,131 +4561,212 @@ fn stalled_automation_execution(
     }
 }
 
-async fn recover_automation_stall(
-    definition: &AutomationDefinition,
-    scheduled_at: Option<i64>,
-    run_id: &str,
-    execution_cwd: &Path,
-    session_target: &AutomationSessionTarget,
-    initial_error: AutomationExecutionError,
-) -> Result<AutomationExecution, AutomationExecutionError> {
-    let resume_target = AutomationSessionTarget {
-        session_id: session_target.session_id.clone(),
-        arguments: vec!["--resume".to_string(), session_target.session_id.clone()],
-        creates_new_session: false,
-    };
-    let mut execution = stalled_automation_execution(initial_error, &session_target.session_id);
-
-    for attempt in 1..=AUTOMATION_STALL_RECOVERY_LIMIT {
-        let recovery_prompt = automation_stall_recovery_prompt(definition, attempt);
-        match invoke_claude(
-            definition,
-            scheduled_at,
-            run_id,
-            execution_cwd,
-            &resume_target,
-            Some(&recovery_prompt),
-        )
-        .await
-        {
-            Ok(continuation) => {
-                return Ok(merge_automation_executions(execution, continuation));
-            }
-            Err(error) if error.recoverable_stall => {
-                let stalled = stalled_automation_execution(error, &session_target.session_id);
-                execution = merge_automation_executions(execution, stalled);
-            }
-            Err(mut error) => {
-                let output = if error.output.trim().is_empty() {
-                    execution.output
-                } else {
-                    format!(
-                        "{}\n\n{}",
-                        execution.output.trim_end(),
-                        error.output.trim_start()
-                    )
-                };
-                let mut trace = execution.trace;
-                trace.append(&mut error.trace);
-                return Err(AutomationExecutionError {
-                    message: format!(
-                        "Scheduled task stall recovery failed on attempt {attempt}: {}",
-                        error.message
-                    ),
-                    trace,
-                    output,
-                    recoverable_stall: false,
-                });
-            }
+fn with_execution_history(
+    mut error: AutomationExecutionError,
+    history: Option<AutomationExecution>,
+) -> AutomationExecutionError {
+    if let Some(mut history) = history {
+        history.trace.append(&mut error.trace);
+        error.trace = history.trace;
+        if error.output.trim().is_empty() {
+            error.output = history.output;
         }
     }
-
-    Err(AutomationExecutionError {
-        message: format!(
-            "Scheduled task remained inactive after {AUTOMATION_STALL_RECOVERY_LIMIT} same-session recovery attempts"
-        ),
-        trace: execution.trace,
-        output: execution.output,
-        recoverable_stall: false,
-    })
+    error
 }
 
-async fn recover_automation_completion(
+async fn execute_automation_session(
     definition: &AutomationDefinition,
     scheduled_at: Option<i64>,
+    started_at: i64,
     run_id: &str,
     execution_cwd: &Path,
     session_target: &AutomationSessionTarget,
-    mut execution: AutomationExecution,
 ) -> Result<AutomationExecution, AutomationExecutionError> {
+    let mut control = AutomationRunControl::new(run_id)?;
+    if definition.kind == "cron" {
+        control.contract = Some(run_contract::RunContract::persist(
+            &automation_data_dir()?.join("run-contracts"),
+            run_id,
+            &session_target.session_id,
+            definition,
+            scheduled_at,
+        )?);
+    }
     let resume_target = AutomationSessionTarget {
         session_id: session_target.session_id.clone(),
-        arguments: vec!["--resume".to_string(), session_target.session_id.clone()],
+        arguments: vec!["--resume".into(), session_target.session_id.clone()],
         creates_new_session: false,
     };
-    for attempt in 1..=AUTOMATION_COMPLETION_RECOVERY_LIMIT {
-        if !automation_needs_completion_recovery(&execution) {
-            break;
-        }
-        let recovery_prompt = automation_completion_recovery_prompt(definition, attempt);
-        match invoke_claude(
+    let mut prompt: Option<String> = None;
+    let mut history: Option<AutomationExecution> = None;
+    let mut completion_repairs = 0;
+    loop {
+        let target = if prompt.is_some() {
+            &resume_target
+        } else {
+            session_target
+        };
+        let result = invoke_claude(
             definition,
             scheduled_at,
             run_id,
             execution_cwd,
-            &resume_target,
-            Some(&recovery_prompt),
+            target,
+            prompt.as_deref(),
+            &mut control,
+            false,
         )
-        .await
-        {
-            Ok(continuation) => {
-                execution = merge_automation_executions(execution, continuation);
-            }
+        .await;
+        let mut execution = match result {
             Err(mut error) => {
-                let output = if error.output.trim().is_empty() {
-                    execution.output
+                let next_prompt = if definition.kind != "cron" {
+                    None
+                } else if error.recoverable_stall
+                    && control.stall_recoveries < AUTOMATION_STALL_RECOVERY_LIMIT
+                {
+                    control.stall_recoveries += 1;
+                    Some(automation_stall_recovery_prompt(
+                        definition,
+                        control.stall_recoveries,
+                    ))
+                } else if error.recoverable_turn_limit
+                    && control.turn_recoveries < AUTOMATION_TURN_RECOVERY_LIMIT
+                {
+                    control.turn_recoveries += 1;
+                    Some(format!(
+                        "The previous CLI invocation reached its 240-turn allowance. Continue the SAME durable session and frozen original task (continuation {}/{}). \
+                         Inspect existing results before acting. Preserve completed effects, reconcile indeterminate calls, and finish the outstanding requirements. \
+                         Do not restart the task or repeat a successful write. Any explicitly configured run deadline and the 720-turn budget still apply.\n{}",
+                        control.turn_recoveries, AUTOMATION_TURN_RECOVERY_LIMIT,
+                        automation_completion_recovery_prompt(definition, 1)))
                 } else {
-                    format!(
-                        "{}\n\n{}",
-                        execution.output.trim_end(),
-                        error.output.trim_start()
-                    )
+                    None
                 };
-                let mut trace = execution.trace;
-                trace.append(&mut error.trace);
-                return Err(AutomationExecutionError {
-                    message: format!(
-                        "Scheduled task completion recovery failed on attempt {attempt}: {}",
-                        error.message
-                    ),
-                    trace,
-                    output,
-                    recoverable_stall: false,
-                });
+                if let Some(next_prompt) = next_prompt {
+                    let stopped = stalled_automation_execution(error, &session_target.session_id);
+                    history = Some(match history {
+                        Some(prior) => merge_automation_executions(prior, stopped),
+                        None => stopped,
+                    });
+                    prompt = Some(next_prompt);
+                    continue;
+                }
+                if error.recoverable_turn_limit && definition.kind == "cron" {
+                    error.message = format!(
+                        "Scheduled task stopped after {} same-session turn-limit continuations (720 total task turns maximum): {}",
+                        control.turn_recoveries, error.message
+                    );
+                    error.recoverable_turn_limit = false;
+                }
+                return Err(with_execution_history(error, history));
             }
+            Ok(execution) => match history.take() {
+                Some(prior) => merge_automation_executions(prior, execution),
+                None => execution,
+            },
+        };
+        if definition.kind != "cron"
+            || parse_automation_failure_directive(&execution.output).is_some()
+        {
+            return Ok(execution);
         }
+
+        let missing = if automation_needs_completion_recovery(&execution) {
+            vec![
+                "A self-contained final report and terminal directive after all background results"
+                    .to_string(),
+            ]
+        } else if let Some(reason) =
+            attention_completion_failure(definition, scheduled_at, started_at)
+        {
+            // The same configured receipt is required for success and attention.
+            vec![reason]
+        } else {
+            let review_prompt = match control
+                .contract
+                .as_ref()
+                .expect("cron contract")
+                .review_prompt(&execution.output)
+            {
+                Ok(prompt) => prompt,
+                Err(message) => {
+                    return Err(with_execution_history(
+                        AutomationExecutionError::new(message),
+                        Some(execution),
+                    ))
+                }
+            };
+            let review_id = uuid::Uuid::new_v4().to_string();
+            let review_target = AutomationSessionTarget {
+                session_id: review_id.clone(),
+                arguments: vec!["--session-id".into(), review_id],
+                creates_new_session: true,
+            };
+            // A bounded, stateless, tool-free check sees the exact original
+            // request and only this candidate report, never recursive summaries.
+            let review = match invoke_claude(
+                definition,
+                scheduled_at,
+                run_id,
+                execution_cwd,
+                &review_target,
+                Some(&review_prompt),
+                &mut control,
+                true,
+            )
+            .await
+            {
+                Ok(review) => review,
+                Err(error) => return Err(with_execution_history(error, Some(execution))),
+            };
+            match control
+                .contract
+                .as_ref()
+                .expect("cron contract")
+                .validate_review(&execution.output, &review.output)
+            {
+                Ok(missing) => missing,
+                Err(message) => {
+                    return Err(with_execution_history(
+                        AutomationExecutionError::new(message),
+                        Some(execution),
+                    ))
+                }
+            }
+        };
+        if missing.is_empty() {
+            if let Err(error) = control.remaining_time() {
+                return Err(with_execution_history(error, Some(execution)));
+            }
+            execution.trace.push(AutomationTraceEvent {
+                sequence: execution.trace.last().map_or(1, |event| event.sequence + 1),
+                event_type: "completion_review".to_string(),
+                summary: format!(
+                    "Verified report sha256: {}",
+                    run_contract::report_hash(&execution.output)
+                ),
+                tool_name: None,
+                tool_use_id: None,
+                parent_tool_use_id: None,
+                agent_id: None,
+                agent_type: None,
+                agent_kind: None,
+                agent_depth: None,
+            });
+            return Ok(execution);
+        }
+        if completion_repairs >= AUTOMATION_COMPLETION_RECOVERY_LIMIT {
+            return Err(with_execution_history(AutomationExecutionError::new(format!(
+                "Completion requirements remain unmet after {completion_repairs} repair attempts: {}",
+                missing.join("; "))), Some(execution)));
+        }
+        completion_repairs += 1;
+        prompt = Some(format!("{}\nCompletion check found these unmet requirements (JSON): {}\nRepair only the missing work or report fields. Check existing receipts before any side effect.",
+            automation_completion_recovery_prompt(definition, completion_repairs),
+            serde_json::to_string(&missing).unwrap()));
+        history = Some(execution);
     }
-    Ok(execution)
 }
 
 fn record_successful_retry(
@@ -4674,6 +4957,16 @@ fn recover_run_from_completion_probe(
     started_at: i64,
     recovered_at: i64,
 ) -> Result<bool, String> {
+    // A receipt proves durable effects, not coverage of a requested report.
+    // New contract-bound runs may not bypass a failed/missing report review
+    // during startup reconciliation. Legacy runs retain their existing policy.
+    if automation_data_dir()?
+        .join("run-contracts")
+        .join(format!("{}.json", sanitize_id(run_id)))
+        .is_file()
+    {
+        return Ok(false);
+    }
     let Some((evidence, recovered_title)) =
         probe_completion_receipt(definition, scheduled_at, started_at)?
     else {
@@ -4826,11 +5119,11 @@ fn attention_completion_failure(
     match probe_completion_receipt(definition, probe_time, started_at) {
         Ok(Some(_)) => None,
         Ok(None) => Some(
-            "The task requested a decision before its required completion receipt existed. The run is incomplete and must resume from its recorded recovery point."
+            "The required completion receipt is missing or stale. The run is incomplete and must resume from its recorded recovery point."
                 .to_string(),
         ),
         Err(error) => Some(format!(
-            "The task requested a decision, but its completion evidence could not be verified: {error}"
+            "The task's completion evidence could not be verified: {error}"
         )),
     }
 }
@@ -4843,7 +5136,7 @@ async fn execute_automation(
 ) {
     // A run already claimed immediately before maintenance waits instead of
     // spawning a second Claude process while the CLI executable is replaced.
-    while crate::cli_update_in_progress() {
+    while crate::cli_update_blocks_launches() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let started_at = now_ms();
@@ -4908,45 +5201,15 @@ async fn execute_automation(
                         };
                         match session_indexed {
                             Ok(()) => {
-                                let first_execution = invoke_claude(
+                                execute_automation_session(
                                     &definition,
                                     scheduled_at,
+                                    started_at,
                                     &run_id,
                                     &directory.execution_cwd,
                                     &session_target,
-                                    None,
                                 )
-                                .await;
-                                let first_execution = match first_execution {
-                                    Err(error)
-                                        if definition.kind == "cron" && error.recoverable_stall =>
-                                    {
-                                        recover_automation_stall(
-                                            &definition,
-                                            scheduled_at,
-                                            &run_id,
-                                            &directory.execution_cwd,
-                                            &session_target,
-                                            error,
-                                        )
-                                        .await
-                                    }
-                                    other => other,
-                                };
-                                match first_execution {
-                                    Ok(execution) if definition.kind == "cron" => {
-                                        recover_automation_completion(
-                                            &definition,
-                                            scheduled_at,
-                                            &run_id,
-                                            &directory.execution_cwd,
-                                            &session_target,
-                                            execution,
-                                        )
-                                        .await
-                                    }
-                                    other => other,
-                                }
+                                .await
                             }
                             Err(error) => {
                                 let rollback = rollback_prepared_execution_directory(
@@ -5130,7 +5393,7 @@ fn claim_due_automations() -> Result<Vec<(AutomationDefinition, String, i64)>, S
 }
 
 async fn scheduler_tick() {
-    if crate::cli_update_in_progress() {
+    if crate::cli_update_blocks_launches() {
         return;
     }
     let recovery_runs = match recovery::claim_ready() {
@@ -5292,7 +5555,7 @@ pub fn install_bundled_skills(app: &AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn run_automation_now(id: String) -> Result<String, String> {
-    if crate::cli_update_in_progress() {
+    if crate::cli_update_blocks_launches() {
         return Err("CLI_UPDATE_IN_PROGRESS".to_string());
     }
     let (definition, run_id) = claim_manual_run(&id)?;
@@ -5303,7 +5566,7 @@ pub fn run_automation_now(id: String) -> Result<String, String> {
 
 #[tauri::command]
 pub fn retry_automation_run(run_id: String, catch_up: Option<bool>) -> Result<String, String> {
-    if crate::cli_update_in_progress() {
+    if crate::cli_update_blocks_launches() {
         return Err("CLI_UPDATE_IN_PROGRESS".to_string());
     }
     let connection = open_database()?;
@@ -5373,10 +5636,11 @@ pub fn cancel_automation_run(run_id: String) -> Result<(), String> {
     let sender = run_cancellations()
         .lock()
         .map_err(|_| "Automation cancellation registry is unavailable".to_string())?
-        .remove(&run_id)
+        .get(&run_id)
+        .cloned()
         .ok_or_else(|| "Run is not attached to this Black Box process".to_string())?;
     sender
-        .send(())
+        .send(true)
         .map_err(|_| "Automation run already stopped".to_string())
 }
 
@@ -6625,6 +6889,164 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_root_native_turn_limit_can_trigger_automatic_continuation() {
+        let terminal = r#"{"type":"result","session_id":"same-session","subtype":"error_max_turns","is_error":true,"num_turns":241}"#;
+        let error = parse_stream_execution(terminal).unwrap_err();
+        assert!(error.recoverable_turn_limit);
+        assert!(!error.recoverable_stall);
+        assert!(automation_exit_error(Some(1), Err(error), "model warning").recoverable_turn_limit);
+        let ordinary = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"tool text says error_max_turns"}"#;
+        assert!(
+            !parse_stream_execution(ordinary)
+                .unwrap_err()
+                .recoverable_turn_limit
+        );
+        let child_then_parent = concat!(
+            "{\"type\":\"result\",\"parent_tool_use_id\":\"child\",\"subtype\":\"error_max_turns\",\"is_error\":true}\n",
+            "{\"type\":\"result\",\"session_id\":\"root\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}"
+        );
+        assert_eq!(
+            root_terminal_result(child_then_parent).unwrap()["session_id"],
+            "root"
+        );
+        assert!(parse_stream_execution(child_then_parent).is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_deadline_and_cancellation_survive_child_boundaries() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut control =
+            AutomationRunControl::with_timeout(&id, Some(Duration::from_secs(20))).unwrap();
+        let deadline = control.deadline;
+        let first_child = control.cancel.clone();
+        drop(first_child);
+        run_cancellations()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .unwrap()
+            .send(true)
+            .unwrap();
+        assert!(*control.cancel.clone().borrow());
+        assert_eq!(
+            control.remaining_time().unwrap_err().message,
+            "Automation cancelled by user"
+        );
+        assert_eq!(deadline, control.deadline);
+        drop(control);
+        assert!(!run_cancellations().lock().unwrap().contains_key(&id));
+        control = AutomationRunControl::new(&id).unwrap();
+        control.deadline = Some(tokio::time::Instant::now());
+        assert!(control
+            .remaining_time()
+            .unwrap_err()
+            .message
+            .contains("total time limit"));
+    }
+
+    #[test]
+    fn automation_wall_clock_limit_requires_an_explicit_positive_override() {
+        for unset in [None, Some(""), Some("0"), Some("-1"), Some("invalid")] {
+            assert_eq!(configured_automation_timeout(unset), None);
+        }
+        assert_eq!(
+            configured_automation_timeout(Some("14400")),
+            Some(Duration::from_secs(4 * 60 * 60))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_control_remains_open_beyond_four_hours_without_a_deadline() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let control =
+            AutomationRunControl::with_timeout(&id, configured_automation_timeout(None)).unwrap();
+        let waiter = tokio::spawn(wait_for_automation_deadline(
+            control.remaining_time().unwrap(),
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(4 * 60 * 60 + 1)).await;
+        assert_eq!(control.remaining_time().unwrap(), None);
+        assert!(!waiter.is_finished());
+        tokio::time::advance(Duration::from_secs(2 * 60 * 60)).await;
+        assert_eq!(control.remaining_time().unwrap(), None);
+        assert!(!waiter.is_finished());
+        assert_eq!(control.remaining_turns, 720);
+        run_cancellations()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .unwrap()
+            .send(true)
+            .unwrap();
+        assert_eq!(
+            control.remaining_time().unwrap_err().message,
+            "Automation cancelled by user"
+        );
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_deadline_expires_at_the_original_boundary_after_resume() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let control =
+            AutomationRunControl::with_timeout(&id, Some(Duration::from_secs(4 * 60 * 60)))
+                .unwrap();
+        tokio::time::advance(Duration::from_secs(4 * 60 * 60 - 10)).await;
+        assert_eq!(
+            control.remaining_time().unwrap(),
+            Some(Duration::from_secs(10))
+        );
+        let waiter = tokio::spawn(wait_for_automation_deadline(
+            control.remaining_time().unwrap(),
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert!(!waiter.is_finished());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(waiter.await.unwrap(), Duration::from_secs(10));
+        assert!(control
+            .remaining_time()
+            .unwrap_err()
+            .message
+            .contains("total time limit"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn latched_cancellation_stops_both_current_and_following_child_groups() {
+        let (cancel, receiver) = watch::channel(false);
+        for index in 0..2 {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "sleep 30 & wait"])
+                .stdout(Stdio::piped());
+            isolate_automation_process_group(&mut command);
+            let mut child = command.spawn().unwrap();
+            let mut stdout = child.stdout.take().unwrap();
+            let (_activity, activity_receiver) = mpsc::channel(1);
+            if index == 0 {
+                cancel.send(true).unwrap();
+            }
+            let result = wait_for_automation_child(
+                &mut child,
+                receiver.clone(),
+                activity_receiver,
+                None,
+                Duration::from_secs(10),
+            )
+            .await;
+            assert_eq!(result, Err(AutomationWaitFailure::Cancelled));
+            let mut remaining = Vec::new();
+            tokio::time::timeout(Duration::from_secs(1), stdout.read_to_end(&mut remaining))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(child.try_wait().unwrap().is_some());
+        }
+    }
+
+    #[test]
     fn read_only_database_connection_cannot_mutate_state() {
         let sandbox = tempfile::tempdir().unwrap();
         let path = sandbox.path().join("automations.sqlite");
@@ -6686,7 +7108,7 @@ mod tests {
         isolate_automation_process_group(&mut command);
         let mut child = command.spawn().unwrap();
         let mut stdout = child.stdout.take().unwrap();
-        let (_cancel_sender, cancel_receiver) = oneshot::channel();
+        let (_cancel_sender, cancel_receiver) = watch::channel(false);
         let (_activity_sender, activity_receiver) = mpsc::channel(1);
         let inactivity = Duration::from_millis(50);
 
@@ -6694,7 +7116,7 @@ mod tests {
             &mut child,
             cancel_receiver,
             activity_receiver,
-            Duration::from_secs(1),
+            None,
             inactivity,
         )
         .await;
@@ -6718,7 +7140,7 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let (_cancel_sender, cancel_receiver) = oneshot::channel();
+        let (_cancel_sender, cancel_receiver) = watch::channel(false);
         let (activity_sender, activity_receiver) = mpsc::channel(1);
         let activity_task = tokio::spawn(async move {
             for _ in 0..5 {
@@ -6731,7 +7153,7 @@ mod tests {
             &mut child,
             cancel_receiver,
             activity_receiver,
-            Duration::from_secs(1),
+            None,
             Duration::from_millis(50),
         )
         .await;
@@ -8125,6 +8547,53 @@ mod tests {
     }
 
     #[test]
+    fn native_compact_status_failure_is_preserved_when_stdout_ends() {
+        let failure = serde_json::json!({"type":"system","subtype":"status","status":null,
+            "compact_result":"failed","compact_error":"Summary exceeded max_tokens"});
+        let error = automation_exit_error(
+            Some(1),
+            parse_stream_execution(&failure.to_string()),
+            "model warning",
+        );
+        assert_eq!(
+            error.message,
+            "Context compaction failed: Summary exceeded max_tokens"
+        );
+        let recovered = format!(
+            "{}\n{}",
+            failure,
+            serde_json::json!({"type":"result","is_error":false,"result":"Recovered"})
+        );
+        assert_eq!(
+            parse_stream_execution(&recovered).unwrap().output,
+            "Recovered"
+        );
+    }
+
+    #[test]
+    fn compact_success_or_child_failure_does_not_leave_a_stale_root_error() {
+        let failure = serde_json::json!({"type":"system","subtype":"status","status":null,
+            "compact_result":"failed","compact_error":"Summary exceeded max_tokens"});
+        let recovered = format!(
+            "{}\n{}",
+            failure,
+            serde_json::json!({"type":"system","subtype":"status","status":null,"compact_result":"success"})
+        );
+        assert_eq!(
+            parse_stream_execution(&recovered).unwrap_err().message,
+            "Claude stream ended without a result event"
+        );
+        let mut child = failure;
+        child["parent_tool_use_id"] = "child-1".into();
+        assert_eq!(
+            parse_stream_execution(&child.to_string())
+                .unwrap_err()
+                .message,
+            "Claude stream ended without a result event"
+        );
+    }
+
+    #[test]
     fn terminal_errors_array_and_truncated_stream_keep_specific_errors() {
         let result = r#"{"type":"result","is_error":true,"errors":["502 gateway request failed"]}"#;
         assert_eq!(
@@ -8321,14 +8790,14 @@ mod tests {
     #[tokio::test]
     async fn cancellation_registry_delivers_signal() {
         let run_id = format!("test-cancel-{}", uuid::Uuid::new_v4());
-        let (sender, receiver) = oneshot::channel();
+        let (sender, mut receiver) = watch::channel(false);
         run_cancellations()
             .lock()
             .unwrap()
             .insert(run_id.clone(), sender);
         let sender = run_cancellations().lock().unwrap().remove(&run_id).unwrap();
-        sender.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), receiver)
+        sender.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), receiver.changed())
             .await
             .unwrap()
             .unwrap();

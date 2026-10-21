@@ -31,6 +31,7 @@ vi.mock('../lib/tauri-bridge', () => ({
     gracefulStopSession: (...args: any[]) => mockGracefulStopSession(...args),
     trackSession: (...args: any[]) => mockTrackSession(...args),
     listActiveProcesses: (...args: any[]) => mockListActiveProcesses(...args),
+    loadConversationRuntimePreferences: vi.fn(async () => ({})),
   },
   onClaudeStream: (...args: any[]) => mockOnClaudeStream(...args),
   onClaudeStderr: (...args: any[]) => mockOnClaudeStderr(...args),

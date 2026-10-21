@@ -176,6 +176,33 @@ describe('attachment transport stays out of user messages', () => {
     expect(parsed.attachments?.[0].detailPaths).toEqual([crop]);
   });
 
+  it.each([
+    '/workspace/.blackbox/tmp/FDE-工程师职级与招聘标准 (2)_17923131058620.png',
+    '/Users/example/Desktop/FDE-工程师职级与招聘标准 (2).png',
+    'C:\\Users\\example\\Desktop\\FDE-工程师职级与招聘标准 (2).png',
+  ])('groups named screenshot crops after reloading original %s', (source) => {
+    const details = Array.from({ length: 24 }, (_, i) =>
+      `/workspace/.blackbox/tmp/FDE-工程师职级与招聘标准 (2)-detail-${i + 1}-x${i * 960}-y0_17923131058771.png`);
+    const body = `Read these screenshots\n\n[Attached files]\n${source}\nRead the original for layout. For small text, read only the relevant original-resolution detail crops (source x/y coordinates in filenames):\n${details.join('\n')}\n/workspace/second.png`;
+    for (const record of [
+      { type: 'user', uuid: 'named-image', timestamp, message: { content: body } },
+      queuedRecord(body),
+    ]) {
+      const loaded = parseSessionMessages([record]).messages[0];
+      expect(loaded.content).toBe('Read these screenshots');
+      expect(loaded.attachments?.map((item) => item.path)).toEqual([source, '/workspace/second.png']);
+      expect(loaded.attachments?.[0].detailPaths).toEqual(details);
+    }
+  });
+
+  it('does not fold unrelated or manually attached detail-like filenames', () => {
+    const unrelated = '/workspace/other-detail-1-x0-y0_17923131058771.png';
+    const sameStem = '/workspace/.blackbox/tmp/image-detail-1-x0-y0_17923131058771.png';
+    expect(parseUserMessageContent(`[Attached files]\n${original}\n${sameStem}`).attachments).toHaveLength(2);
+    expect(parseUserMessageContent(`${prompt}\n${unrelated}`).attachments?.map((item) => item.path))
+      .toEqual([original, unrelated]);
+  });
+
   it('restores an unsent image queue on process exit without losing the existing draft', () => {
     const chat = useChatStore.getState();
     chat.ensureTab('exit');

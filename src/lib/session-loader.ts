@@ -159,7 +159,7 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
     return '';
   };
 
-  const bindToolResult = (toolUseId: string | undefined, resultText: string) => {
+  const bindToolResult = (toolUseId: string | undefined, resultText: string, isError = false) => {
     if (!toolUseId) return;
     const idx = toolUseIdToIndex.get(toolUseId);
     if (idx === undefined || !messages[idx]) return;
@@ -167,6 +167,10 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
     messages[idx] = {
       ...messages[idx],
       toolCompleted: true,
+      ...(messages[idx].type === 'question' ? {
+        resolved: !isError,
+        interactionState: isError ? 'expired' as const : 'resolved' as const,
+      } : {}),
       ...(safeResult ? { toolResultContent: safeResult } : {}),
     };
   };
@@ -303,13 +307,14 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
             (hasTopLevelToolUseResult || hasTopLevelToolResult)
               ? (topLevelResultText || blockResultText)
               : blockResultText,
+            b.is_error === true || msg.is_error === true,
           );
         }
       }
       if (msg.type === 'tool_result') {
-        bindToolResult(msg.tool_use_id, extractToolResultText(msg.content ?? msg.output));
+        bindToolResult(msg.tool_use_id, extractToolResultText(msg.content ?? msg.output), msg.is_error === true);
       } else if (hasTopLevelToolUseResult || hasTopLevelToolResult) {
-        bindToolResult(msg.tool_use_id ?? msg.toolUseId, topLevelResultText);
+        bindToolResult(msg.tool_use_id ?? msg.toolUseId, topLevelResultText, msg.is_error === true);
       }
       continue;
     }
@@ -319,6 +324,10 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
       const blocks = Array.isArray(msg.message?.content) ? msg.message.content : [];
       const userTexts: string[] = [];
       for (const b of blocks) {
+        if (b?.type === 'tool_result') {
+          bindToolResult(b.tool_use_id, extractToolResultText(b.content ?? b.output), b.is_error === true);
+          continue;
+        }
         const rawText = typeof b === 'string' ? b : b?.type === 'text' ? b.text : '';
         const text = typeof rawText === 'string'
           ? unwrapInterruptedContinuationPrompt(rawText)
@@ -451,7 +460,10 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
                 toolName: block.name,
                 toolInput: block.input,
                 questions: block.input.questions,
-                resolved: true,
+                // A tool call proves that a question was asked, not answered.
+                // Disk history has no live control handle; the stream owns it.
+                resolved: false,
+                interactionState: 'expired',
                 timestamp: normalizeSessionTimestamp(msg.timestamp),
                 cwd: typeof msg.cwd === 'string' && msg.cwd.trim() ? msg.cwd : undefined,
               };
@@ -491,18 +503,7 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
                 ? block.content
                 : block.output || '';
             if (block.tool_use_id) {
-              const idx = toolUseIdToIndex.get(block.tool_use_id);
-              if (idx !== undefined && messages[idx]) {
-                const safeResult = sanitizeToolResultForDisplay(
-                  messages[idx].toolName,
-                  resultText,
-                );
-                messages[idx] = {
-                  ...messages[idx],
-                  toolCompleted: true,
-                  ...(safeResult ? { toolResultContent: safeResult } : {}),
-                };
-              }
+              bindToolResult(block.tool_use_id, resultText, block.is_error === true);
             }
           }
         }

@@ -39,9 +39,18 @@ export async function reconcileDurableSessionTranscript(
   const claimedMessageIds = new Set<string>();
   let changed = false;
 
-  for (const message of parsed.messages) {
-    const current = existing.get(message.id)
-      ?? findTranscriptMessageMatch(currentMessages, message, claimedMessageIds);
+  for (const durableMessage of parsed.messages) {
+    const current = existing.get(durableMessage.id)
+      ?? findTranscriptMessageMatch(currentMessages, durableMessage, claimedMessageIds);
+    // JSONL has no control request/answer acknowledgement until tool_result.
+    // A disk refresh must preserve the live question, including a response
+    // currently being sent, instead of hiding it behind a synthetic success.
+    const message = current?.type === 'question' && !durableMessage.toolCompleted
+      ? { ...durableMessage, resolved: current.resolved,
+        interactionState: current.interactionState,
+        interactionError: current.interactionError,
+        toolCompleted: current.toolCompleted }
+      : durableMessage;
     if (!current) {
       const { toolResultContent, ...baseMessage } = message;
       chat.addMessage(sessionId, baseMessage);
@@ -73,6 +82,11 @@ export async function reconcileDurableSessionTranscript(
         responseContext: message.responseContext,
         resolved: message.resolved,
         interactionState: message.interactionState,
+        interactionError: message.interactionError,
+        ...(message.type === 'question' ? {
+          questions: message.questions?.length ? message.questions : current.questions,
+          toolInput: message.toolInput ?? current.toolInput,
+        } : {}),
         cwd: preferMessageCwd(current.cwd, message.cwd),
         timestamp: message.timestamp || current.timestamp,
         subAgentDepth: message.subAgentDepth ?? current.subAgentDepth,

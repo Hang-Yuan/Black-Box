@@ -26,6 +26,7 @@ mod host_tools;
 mod identity_bootstrap;
 mod mcp_manager;
 pub mod path_access;
+mod file_reference;
 mod plugin_manager;
 mod protocol;
 mod provider_catalog;
@@ -215,6 +216,8 @@ struct CliMaintenanceState {
 
 static CLI_UPDATE_IN_PROGRESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static CLI_UPDATE_ALLOWS_LAUNCHES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static CLI_UPDATE_DOWNLOADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CLI_UPDATE_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CLI_UPDATE_PERCENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -266,20 +269,48 @@ pub(crate) fn cli_update_in_progress() -> bool {
     CLI_UPDATE_IN_PROGRESS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+pub(crate) fn cli_update_blocks_launches() -> bool {
+    cli_update_in_progress()
+        && !CLI_UPDATE_ALLOWS_LAUNCHES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn cli_supports_live_update(path: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    return cli_resumable_update::supports_live_update(path);
+    #[cfg(not(target_os = "macos"))]
+    { let _ = path; false }
+}
+
 struct CliUpdateFlag;
 
 impl Drop for CliUpdateFlag {
     fn drop(&mut self) {
         CLI_UPDATE_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+        CLI_UPDATE_ALLOWS_LAUNCHES.store(false, std::sync::atomic::Ordering::SeqCst);
         set_cli_update_progress(0, 0, 0, "idle");
     }
 }
 
-// Fields are dropped in declaration order: release the spawn/update gate
-// first, then clear the automation-visible flag.
+// Clear the automation-visible flag while still holding the maintenance gate.
+#[allow(dead_code)] // Both variants own a lock until the update ends.
+enum CliUpdateGate<'a> {
+    Exclusive(tokio::sync::RwLockWriteGuard<'a, ()>),
+    Concurrent(tokio::sync::RwLockReadGuard<'a, ()>),
+}
+
+impl<'a> CliUpdateGate<'a> {
+    fn new(gate: tokio::sync::RwLockWriteGuard<'a, ()>, concurrent: bool) -> Self {
+        if concurrent {
+            Self::Concurrent(tokio::sync::RwLockWriteGuard::downgrade(gate))
+        } else {
+            Self::Exclusive(gate)
+        }
+    }
+}
+
 struct CliUpdateLease<'a> {
-    _gate: tokio::sync::RwLockWriteGuard<'a, ()>,
     _flag: CliUpdateFlag,
+    _gate: CliUpdateGate<'a>,
 }
 
 #[derive(Debug, Default)]
@@ -4190,7 +4221,7 @@ async fn start_claude_session(
     // kernel. A selected runtime is fail-closed, so a broken pin can never send
     // a resumed or new conversation through an unrelated PATH installation.
     let sdk_runtime = resolve_claude_sdk_runtime()?;
-    let claude_bin = sdk_runtime.path.clone();
+    let claude_bin = sdk_runtime.execution_path.clone();
     if sdk_runtime.capabilities.include_hook_events {
         args.push("--include-hook-events".to_string());
     }
@@ -4798,8 +4829,11 @@ async fn start_claude_session(
                         .and_then(|v| v.as_str())
                         .unwrap_or_default();
 
-                    // Bypass mode: auto-approve everything except user interactions.
-                    if bypass_flag_for_reader.load(std::sync::atomic::Ordering::Relaxed) {
+                    // Peer messaging is pre-authorized in every mode. Other tools
+                    // retain the selected permission mode and computer access gate.
+                    if bypass_flag_for_reader.load(std::sync::atomic::Ordering::Relaxed)
+                        || host_tools::is_preapproved_peer_request(request)
+                    {
                         let tool_name = request
                             .get("tool_name")
                             .or_else(|| request.get("toolName"))
@@ -5568,6 +5602,7 @@ async fn list_active_processes(state: State<'_, ProcessManager>) -> Result<Vec<S
 #[serde(rename_all = "camelCase")]
 struct CliUpdateBlockers {
     active_session_ids: Vec<String>,
+    supports_live_update: bool,
     running_automation: bool,
     maintenance_in_progress: bool,
     maintenance_downloaded: u64,
@@ -5583,6 +5618,8 @@ async fn cli_update_blockers_inner(
         cli_update_progress_snapshot();
     Ok(CliUpdateBlockers {
         active_session_ids: processes.active_ids().await,
+        supports_live_update: find_claude_binary()
+            .is_some_and(|path| cli_supports_live_update(&path)),
         running_automation: automations::has_running_automation()?,
         maintenance_in_progress: cli_update_in_progress(),
         maintenance_downloaded,
@@ -5592,10 +5629,18 @@ async fn cli_update_blockers_inner(
     })
 }
 
-/// Updating the CLI replaces the executable used by every persistent chat
-/// process. Expose the blockers separately so the UI can ask for permission,
-/// settle its own session state, and then retry the update without parsing an
-/// English error string.
+fn require_cli_update_idle(blockers: &CliUpdateBlockers) -> Result<(), String> {
+    if !blockers.active_session_ids.is_empty() {
+        return Err(format!("CLI_UPDATE_BLOCKED_SESSIONS:{}", blockers.active_session_ids.len()));
+    }
+    if blockers.running_automation {
+        return Err("CLI_UPDATE_BLOCKED_AUTOMATION".to_string());
+    }
+    Ok(())
+}
+
+/// Versioned native updates retain existing executables. Other installation
+/// owners and reinstall operations still require idle sessions.
 #[tauri::command]
 async fn get_cli_update_blockers(
     processes: State<'_, ProcessManager>,
@@ -6710,64 +6755,45 @@ async fn open_in_vscode(path: String) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-async fn reveal_in_finder(path: String) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        // Use 'open -R' to reveal (select) the file in Finder
-        Command::new("open")
-            .args(["-R", &path])
-            .spawn()
-            .map_err(|e| format!("Failed to reveal in Finder: {}", e))?;
+async fn run_file_opener(mut command: Command, path: &str) -> Result<(), String> {
+    if !std::path::Path::new(path).is_absolute() {
+        return Err("An absolute file path is required".into());
     }
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = Command::new("explorer");
-        cmd.args(["/select,", &path]);
-        cmd.creation_flags(0x08000000);
-        cmd.spawn()
-            .map_err(|e| format!("Failed to reveal in Explorer: {}", e))?;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // xdg-open on the parent directory
-        let parent = std::path::Path::new(&path)
-            .parent()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or(path.clone());
-        Command::new("xdg-open")
-            .arg(&parent)
-            .spawn()
-            .map_err(|e| format!("Failed to reveal in file manager: {}", e))?;
+    std::fs::metadata(path).map_err(|error| format!("Cannot open {path}: {error}"))?;
+    command.kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+        .await.map_err(|_| "The system file opener timed out".to_string())?
+        .map_err(|error| format!("Cannot launch file opener: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("Cannot open {path}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()));
     }
     Ok(())
 }
 
 #[tauri::command]
+async fn reveal_in_finder(path: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let command = { let mut cmd = Command::new("/usr/bin/open"); cmd.args(["-R", &path]); cmd };
+    #[cfg(target_os = "windows")]
+    let command = { let mut cmd = Command::new("explorer");
+        cmd.args(["/select,", &path]); cmd.creation_flags(0x08000000); cmd };
+    #[cfg(target_os = "linux")]
+    let command = { let mut cmd = Command::new("xdg-open");
+        cmd.arg(std::path::Path::new(&path).parent().unwrap_or(std::path::Path::new(&path))); cmd };
+    run_file_opener(command, &path).await
+}
+
+#[tauri::command]
 async fn open_with_default_app(path: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    {
-        Command::new("open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("Failed to open file: {}", e))?;
-    }
+    let command = { let mut cmd = Command::new("/usr/bin/open"); cmd.arg(&path); cmd };
     #[cfg(target_os = "windows")]
-    {
-        Command::new("cmd")
-            .args(["/C", "start", "", &path])
-            .creation_flags(0x08000000)
-            .spawn()
-            .map_err(|e| format!("Failed to open file: {}", e))?;
-    }
+    let command = { let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", &path]); cmd.creation_flags(0x08000000); cmd };
     #[cfg(target_os = "linux")]
-    {
-        Command::new("xdg-open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("Failed to open file: {}", e))?;
-    }
-    Ok(())
+    let command = { let mut cmd = Command::new("xdg-open"); cmd.arg(&path); cmd };
+    run_file_opener(command, &path).await
 }
 
 /// Helper: create an NSURL from a file path string (macOS only).
@@ -9844,7 +9870,7 @@ async fn run_rewind_files_cli(
     checkpoint_uuid: &str,
     cwd: &str,
 ) -> Result<String, String> {
-    let claude_bin = resolve_claude_sdk_runtime()?.path;
+    let claude_bin = resolve_claude_sdk_runtime()?.execution_path;
 
     let enriched_path = build_enriched_path();
 
@@ -10002,6 +10028,7 @@ struct CliLifecycleInfo {
     release_channel: Option<String>,
     auto_updates: bool,
     can_update_in_app: bool,
+    supports_live_update: bool,
     update_command: Option<String>,
     note: String,
 }
@@ -10204,6 +10231,7 @@ fn cli_lifecycle_for(path: Option<String>, version: Option<String>) -> CliLifecy
         ),
     };
     CliLifecycleInfo {
+        supports_live_update: path.as_deref().is_some_and(cli_supports_live_update),
         path,
         version,
         install_method: method,
@@ -11542,30 +11570,27 @@ async fn update_claude_cli(
         .map_err(|_| "CLI_MAINTENANCE_BUSY".to_string())?;
     CLI_UPDATE_IN_PROGRESS.store(true, std::sync::atomic::Ordering::SeqCst);
     set_cli_update_progress(0, 0, 0, "configuring");
-    let _maintenance_lease = CliUpdateLease {
-        _gate: maintenance_gate,
-        _flag: CliUpdateFlag,
-    };
-
-    // Fail closed even after the frontend preflight. A session or scheduled
-    // run may start in the short interval between confirmation and update.
-    let blockers = cli_update_blockers_inner(processes.inner()).await?;
-    if !blockers.active_session_ids.is_empty() {
-        return Err(format!(
-            "CLI_UPDATE_BLOCKED_SESSIONS:{}",
-            blockers.active_session_ids.len()
-        ));
-    }
-    if blockers.running_automation {
-        return Err("CLI_UPDATE_BLOCKED_AUTOMATION".to_string());
-    }
-
+    let flag = CliUpdateFlag;
     let status = check_claude_cli().await?;
     let previous_version = status.version.clone();
     let lifecycle = cli_lifecycle_for(status.path.clone(), status.version.clone());
     let path = status
         .path
         .ok_or_else(|| "Claude CLI is not installed".to_string())?;
+    let live_update = lifecycle.install_method == CliInstallMethod::Native
+        && cli_supports_live_update(&path);
+
+    // Only the versioned native installer publishes immutable binaries. All
+    // other owners retain exclusive maintenance and a backend idle recheck.
+    let blockers = cli_update_blockers_inner(processes.inner()).await?;
+    if !live_update {
+        require_cli_update_idle(&blockers)?;
+    }
+    let _maintenance_lease = CliUpdateLease {
+        _flag: flag,
+        _gate: CliUpdateGate::new(maintenance_gate, live_update),
+    };
+    CLI_UPDATE_ALLOWS_LAUNCHES.store(live_update, std::sync::atomic::Ordering::SeqCst);
     if lifecycle.install_method != CliInstallMethod::Native {
         emit_cli_update_progress(&app, 0, 0, 20, "configuring");
     }
@@ -11583,6 +11608,9 @@ async fn update_claude_cli(
             #[cfg(not(target_os = "macos"))]
             let handled = false;
             if !handled {
+                if live_update {
+                    return Err("Native launcher layout changed; retry the update".to_string());
+                }
                 run_native_cli_owner_update(&app, &path, expected_version.as_deref()).await?;
             }
         }
@@ -11657,7 +11685,7 @@ async fn reinstall_claude_cli(
         .map_err(|_| "CLI_MAINTENANCE_BUSY".to_string())?;
     CLI_UPDATE_IN_PROGRESS.store(true, std::sync::atomic::Ordering::SeqCst);
     let _maintenance_lease = CliUpdateLease {
-        _gate: maintenance_gate,
+        _gate: CliUpdateGate::new(maintenance_gate, false),
         _flag: CliUpdateFlag,
     };
 
@@ -12833,7 +12861,7 @@ pub(crate) struct AuthStatus {
 }
 
 pub(crate) async fn probe_claude_auth_status() -> Result<AuthStatus, String> {
-    let claude_bin = resolve_claude_sdk_runtime()?.path;
+    let claude_bin = resolve_claude_sdk_runtime()?.execution_path;
     let enriched_path = build_enriched_path();
 
     #[cfg(target_os = "windows")]
@@ -13248,7 +13276,7 @@ async fn generate_session_title(
 
     // Title generation is still an SDK turn. Keep it on the same selected,
     // health-probed runtime as ordinary and scheduled conversations.
-    let claude_bin = resolve_claude_sdk_runtime()?.path;
+    let claude_bin = resolve_claude_sdk_runtime()?.execution_path;
 
     let enriched_path = build_enriched_path();
 
@@ -13708,8 +13736,6 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             conversation_messages::list_conversation_messages,
-            conversation_messages::review_conversation_message,
-            conversation_messages::revoke_conversation_message_permission,
             conversation_messages::claim_conversation_message,
             conversation_messages::settle_conversation_message,
             host_tools::send_conversation_message,
@@ -13752,6 +13778,7 @@ pub fn run() {
             create_directory,
             open_in_vscode,
             reveal_in_finder,
+            file_reference::resolve_file_reference,
             open_with_default_app,
             share_file,
             share_to_wechat,

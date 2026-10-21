@@ -1,11 +1,13 @@
 import { bridge, type ConversationMessage } from './tauri-bridge';
 import { captureSpawnConfiguration } from './api-provider';
 import { parseSessionMessages } from './session-loader';
+import { isOpenInteraction } from './interaction-state';
 import { spawnSession } from './sessionLifecycle';
+import { getConversationRuntimePreference, rememberConversationRuntimePreference } from './conversation-runtime-preferences';
 import { useChatStore, isSessionBusy, type TabSession } from '../stores/chatStore';
 import { useSessionStore } from '../stores/sessionStore';
 import { useProviderStore } from '../stores/providerStore';
-import { type ThinkingLevel, type SessionMode, type CliPermissionMode, mapSessionModeToPermissionMode } from '../stores/settingsStore';
+import { type ThinkingLevel, type SessionMode, type CliPermissionMode, mapSessionModeToPermissionMode, useSettingsStore } from '../stores/settingsStore';
 
 export function peerMessageText(message: ConversationMessage): string {
   return [
@@ -22,7 +24,7 @@ export function targetCanReceive(tab: TabSession | undefined): boolean {
   return !tab || (!isSessionBusy(tab.sessionStatus)
     && !tab.waitingFor
     && tab.pendingUserMessages.length === 0
-    && !tab.messages.some((m) => ['question', 'permission', 'plan_review'].includes(m.type) && !m.resolved));
+    && !tab.messages.some(isOpenInteraction));
 }
 
 /**
@@ -86,8 +88,7 @@ export async function deliverConversationMessage(message: ConversationMessage): 
       const providerStore = useProviderStore.getState();
       if (!providerStore.loaded) await providerStore.load();
       await useProviderStore.getState().flushSave();
-      const preferences = await bridge.loadConversationRuntimePreferences();
-      const preference = preferences[id];
+      const preference = await getConversationRuntimePreference(id);
       const defaults = useProviderStore.getState();
       const config = captureSpawnConfiguration({
         providerId: preference?.providerId ?? defaults.defaultApi,
@@ -97,8 +98,16 @@ export async function deliverConversationMessage(message: ConversationMessage): 
         agentTeamsEnabled: tab.sessionMeta.configSnapshot?.agentTeamsEnabled ?? false,
       });
       if (!config.ok) throw new Error('Configure the target conversation provider and model before receiving messages');
-      const mode: SessionMode = tab.sessionMeta.snapshotMode ?? 'ask';
+      const mode: SessionMode = preference?.sessionMode
+        ?? tab.sessionMeta.snapshotMode ?? useSettingsStore.getState().sessionMode;
       const permissionMode: CliPermissionMode = mapSessionModeToPermissionMode(mode);
+      await rememberConversationRuntimePreference(id, {
+        providerId: config.providerId,
+        selectedModel: preference?.selectedModel ?? defaults.defaultMainModel ?? 'sonnet',
+        auxiliaryModel: preference?.auxiliaryModel ?? defaults.defaultAuxiliaryModel ?? 'sonnet',
+        customModelId: preference?.customModelId ?? null,
+        sessionMode: mode,
+      });
       const stdinId = 'desk_peer_' + crypto.randomUUID();
       inputAttempted = true;
       await spawnSession({

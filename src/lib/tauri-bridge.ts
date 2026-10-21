@@ -27,7 +27,7 @@ export interface ConversationMessage {
   sourceId: string;
   targetId: string;
   text: string;
-  status: 'awaiting_approval' | 'queued' | 'dispatching' | 'delivered' | 'failed' | 'uncertain' | 'cancelled';
+  status: 'queued' | 'dispatching' | 'delivered' | 'failed' | 'uncertain' | 'cancelled';
   createdAt: number;
   detail?: string | null;
 }
@@ -325,12 +325,14 @@ export interface CliLifecycleInfo {
   releaseChannel: string | null;
   autoUpdates: boolean;
   canUpdateInApp: boolean;
+  supportsLiveUpdate?: boolean;
   updateCommand: string | null;
   note: string;
 }
 
 export interface CliUpdateBlockers {
   activeSessionIds: string[];
+  supportsLiveUpdate?: boolean;
   runningAutomation: boolean;
   maintenanceInProgress: boolean;
   maintenanceDownloaded: number;
@@ -571,6 +573,8 @@ export interface ConversationRuntimePreference {
   selectedModel: 'fable' | 'opus' | 'sonnet' | 'haiku';
   auxiliaryModel: 'fable' | 'opus' | 'sonnet' | 'haiku';
   customModelId: string | null;
+  /** Absent only in metadata written before per-conversation mode persistence. */
+  sessionMode?: import('../stores/settingsStore').SessionMode;
 }
 
 export interface UnifiedCommand {
@@ -787,10 +791,6 @@ export const bridge = {
   listConversationMessages: () => invoke<ConversationMessage[]>('list_conversation_messages'),
   sendConversationMessage: (sourceId: string, targetId: string, message: string, clientKey: string) =>
     invoke<ConversationMessage>('send_conversation_message', { sourceId, targetId, message, clientKey }),
-  reviewConversationMessage: (id: string, approve: boolean, alwaysAllow = false) =>
-    invoke<ConversationMessage>('review_conversation_message', { id, approve, alwaysAllow }),
-  revokeConversationMessagePermission: (sourceId: string, targetId: string) =>
-    invoke<void>('revoke_conversation_message_permission', { sourceId, targetId }),
   claimConversationMessage: (id: string) => invoke<boolean>('claim_conversation_message', { id }),
   settleConversationMessage: (id: string, status: 'queued' | 'delivered' | 'failed' | 'uncertain', detail?: string) =>
     invoke<void>('settle_conversation_message', { id, status, detail: detail ?? null }),
@@ -875,6 +875,12 @@ export const bridge = {
 
   openWithDefaultApp: (path: string) =>
     invoke<void>('open_with_default_app', { path }),
+
+  // Call only after a user clicks a local file or chooses a file action.
+  resolveFileReference: (paths: string[], tabId?: string) =>
+    invoke<{ path: string; candidate_index: number; is_dir: boolean } | null>(
+      'resolve_file_reference', { paths, tabId },
+    ),
 
   shareFile: (path: string) =>
     invoke<void>('share_file', { path }),

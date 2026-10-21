@@ -1,7 +1,7 @@
 {
   "name": "blackbox",
   "private": true,
-  "version": "0.14.88",
+  "version": "0.14.92",
   "packageManager": "pnpm@9.15.9",
   "type": "module",
   "scripts": {
@@ -16,6 +16,7 @@
     "test:scheduler-plugin-subagent-smoke": "BLACKBOX_SMOKE_PLUGIN_SUBAGENT=1 bash scripts/run-isolated.sh node scripts/scheduler-smoke.mjs",
     "test:scheduler-agent-team-smoke": "BLACKBOX_SMOKE_AGENT_TEAM=1 bash scripts/run-isolated.sh node scripts/scheduler-smoke.mjs",
     "test:automation-lifecycle-smoke": "bash scripts/run-isolated.sh node scripts/automation-lifecycle-smoke.mjs",
+    "test:automation-continuation-smoke": "bash scripts/run-isolated.sh node scripts/automation-continuation-smoke.mjs",
     "test:tool-use-smoke": "bash scripts/run-isolated.sh node scripts/tool-use-smoke.mjs",
     "test:ask-user-question-smoke": "bash scripts/run-isolated.sh node scripts/ask-user-question-smoke.mjs",
     "test:permission-profile-smoke": "bash scripts/run-isolated.sh node scripts/permission-profile-smoke.mjs",
