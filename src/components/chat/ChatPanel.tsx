@@ -3,6 +3,8 @@ import { isUnreadReplyCandidate } from '../../lib/conversation-unread';
 import { ConversationHandoff } from './ConversationHandoff';
 import { ConversationTools } from './ConversationTools';
 import { ConversationLinks } from './ConversationLinks';
+import { buildConversationLinkAnchors, conversationLinkAnchorId } from '../../lib/conversation-link-anchors';
+import { useConversationToolsStore } from '../../stores/conversationToolsStore';
 import { classifySessionSilence, projectContextPressure, resolveDisplayedContextWindow } from '../../lib/context-recovery';
 import { isCompactionActive, type CompactionState } from '../../lib/compaction-state';
 import { isOpenInteraction } from '../../lib/interaction-state';
@@ -1005,6 +1007,11 @@ export function ChatPanel() {
     () => buildConversationDisplayItems(messages, sessionStatus),
     [messages, sessionStatus],
   );
+  const peerMessages = useConversationToolsStore((s) => s.messages);
+  const conversationLinks = useMemo(
+    () => buildConversationLinkAnchors(displayItems, selectedSessionId, peerMessages),
+    [displayItems, selectedSessionId, peerMessages],
+  );
   const hasActiveProcessGroup = useMemo(
     () => displayItems.some((item) => item.kind === 'process_group' && item.active),
     [displayItems],
@@ -1299,6 +1306,8 @@ export function ChatPanel() {
         ) : (
           <div className="max-w-3xl mx-auto">
             {displayItems.map((item, displayIdx) => {
+              const linkedMessages = conversationLinks.get(conversationLinkAnchorId(item));
+              const links = linkedMessages?.length ? <ConversationLinks messages={linkedMessages} /> : null;
               // Determine spacing based on item type
               const isCompact = item.kind === 'tool_group' || item.kind === 'process_group'
                 || (item.kind === 'message' && ['tool_use', 'tool_result', 'thinking', 'todo', 'plan', 'plan_review'].includes(item.msg.type));
@@ -1324,6 +1333,7 @@ export function ChatPanel() {
                     data-conversation-turn-key={conversationTurnKeys[item.startIdx]}
                   >
                     <ToolGroup messages={item.msgs} />
+                    {links}
                   </div>
                 );
               }
@@ -1352,6 +1362,7 @@ export function ChatPanel() {
                       active={item.active}
                       basePath={sessionMeta.cwdSnapshot}
                     />
+                    {links}
                   </div>
                 );
               }
@@ -1377,6 +1388,7 @@ export function ChatPanel() {
                     isFirstInGroup={isFirstInGroup}
                     basePath={sessionMeta.cwdSnapshot}
                   />
+                  {links}
                 </div>
               );
             })}
@@ -1426,7 +1438,6 @@ export function ChatPanel() {
                 />
               </div>
             ))}
-            <ConversationLinks key={selectedSessionId} sourceId={selectedSessionId} />
             {/* Inline activity status indicator — like Claude Desktop App */}
             {(sessionStatus === 'running' || sessionStatus === 'reconnecting' || sessionStatus === 'stopping' || activityStatus.phase === 'awaiting') && (
               <ActivityIndicator

@@ -44,18 +44,18 @@ export function conversationLinkState(message: ConversationMessage, session: Ses
   return { label: conversationMessageStatus(message, zh) + (zh ? '，等待回复' : ' · waiting for reply'), preview: '' };
 }
 
-export function ConversationLinks({ sourceId }: { sourceId: string | null }) {
+export function ConversationLinks({ messages }: { messages: readonly ConversationMessage[] }) {
   const zh = useSettingsStore((s) => s.locale === 'zh');
-  const messages = useConversationToolsStore((s) => s.messages);
+  const receipts = useConversationToolsStore((s) => s.messages);
   const sessions = useSessionStore((s) => s.sessions);
   const names = useSessionStore((s) => s.customPreviews);
   const tabs = useChatStore((s) => s.tabs);
   const [expanded, setExpanded] = useState(false);
-  // Keep the latest receipt for each destination. One conversation stays one
-  // compact row, regardless of how many updates were sent there.
+  // Deduplicate destinations only within this answer's sends. Other turns
+  // retain their own receipts and never acquire a conversation-wide footer.
   const latest = new Map<string, ConversationMessage>();
   for (const message of [...messages].sort((a, b) => b.createdAt - a.createdAt)) {
-    if (message.sourceId === sourceId && !latest.has(message.targetId)) latest.set(message.targetId, message);
+    if (!latest.has(message.targetId)) latest.set(message.targetId, message);
   }
   const links = [...latest.values()];
   if (!links.length) return null;
@@ -63,9 +63,9 @@ export function ConversationLinks({ sourceId }: { sourceId: string | null }) {
     className="my-3 overflow-hidden rounded-xl border border-border-subtle bg-bg-secondary/50 divide-y divide-border-subtle">
     {(expanded ? links : links.slice(0, 4)).map((message) => {
       const session = sessions.find((s) => s.id === message.targetId);
-      const state = conversationLinkState(message, session, tabs.get(message.targetId), zh, messages);
+      const state = conversationLinkState(message, session, tabs.get(message.targetId), zh, receipts);
       const title = names[message.targetId] || session?.preview || (zh ? '新会话' : 'New conversation');
-      return <button key={message.targetId} data-conversation-target={message.targetId}
+      return <button key={message.targetId} data-conversation-target={message.targetId} data-conversation-message-id={message.id}
         type="button" disabled={!session} aria-label={(zh ? '打开会话：' : 'Open conversation: ') + title}
         onClick={() => {
           useSettingsStore.getState().setMainView('chat');

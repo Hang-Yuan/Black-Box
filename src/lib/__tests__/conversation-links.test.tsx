@@ -20,7 +20,7 @@ describe('compact linked conversations', () => {
     fixture.messages = [message, { ...message, id: 'later', createdAt: 101 },
       ...Array.from({ length: 5 }, (_, i) => ({ ...message, id: `r${i}`, targetId: `t${i}` }))];
     fixture.sessions = [session, ...Array.from({ length: 5 }, (_, i) => ({ ...session, id: `t${i}`, preview: `Title ${i}` }))];
-    const html = renderToStaticMarkup(<ConversationLinks sourceId="source" />);
+    const html = renderToStaticMarkup(<ConversationLinks messages={fixture.messages} />);
     expect(html.match(/data-conversation-target=/g)).toHaveLength(4);
     expect(html.match(/data-conversation-target="target"/g)).toHaveLength(1);
     expect(html).toContain('查看全部 6 个会话');
@@ -40,7 +40,7 @@ describe('compact linked conversations', () => {
     expect(conversationLinkState(message, session, tab, true)).toEqual({ label: '对方最新动态 · 暂无回信记录', preview: 'Final answer' });
     expect(conversationLinkState({ ...message, status: 'uncertain' }, session, tab, true).preview).toBe('');
     fixture.tabs.set('target', tab);
-    const html = renderToStaticMarkup(<ConversationLinks sourceId="source" />);
+    const html = renderToStaticMarkup(<ConversationLinks messages={[message]} />);
     expect(html).toContain('Final answer');
     expect(html).toContain('暂无回信记录');
     expect(html).not.toContain('PRIVATE');
@@ -53,7 +53,7 @@ describe('compact linked conversations', () => {
       text: '01:10 returned result', inReplyTo: 'r', createdAt: 120 };
     expect(conversationLinkState(message, session, tab, true, [reply])).toEqual({ label: '已收到回信', preview: reply.text });
     fixture.tabs.set('target', tab); fixture.messages.push(reply);
-    const html = renderToStaticMarkup(<ConversationLinks sourceId="source" />);
+    const html = renderToStaticMarkup(<ConversationLinks messages={[message]} />);
     expect(html).toContain('已收到回信');
     expect(html).toContain('01:10 returned result');
     expect(html).not.toContain('01:46 local answer');
@@ -78,9 +78,17 @@ describe('compact linked conversations', () => {
     expect(conversationLinkState({ ...message, inReplyTo: 'parent' }, session, undefined, true).label).toBe('回信已投递');
   });
   it('ignores unrelated receipts and replies preceding the request', () => {
-    expect(renderToStaticMarkup(<ConversationLinks sourceId="unrelated" />)).toBe('');
+    expect(renderToStaticMarkup(<ConversationLinks messages={[]} />)).toBe('');
     const tab: any = { sessionStatus: 'completed', messages: [{ role: 'assistant', type: 'text', content: 'Old answer', isFinalResponse: true, timestamp: 1 }] };
     expect(conversationLinkState(message, session, tab, true).preview).toBe('');
+  });
+  it('renders only this answer’s sends, even when the same session has many other receipts', () => {
+    fixture.messages.push({ ...message, id: 'another-send', targetId: 'another-target' });
+    fixture.sessions.push({ ...session, id: 'another-target', preview: 'Unrelated task' });
+    const html = renderToStaticMarkup(<ConversationLinks messages={[message]} />);
+    expect(html.match(/data-conversation-target=/g)).toHaveLength(1);
+    expect(html).toContain('data-conversation-message-id="r"');
+    expect(html).not.toContain('Unrelated task');
   });
   it('labels actual delivery separately from the requested mode and preserves legacy uncertainty', () => {
     expect(conversationMessageStatus({ ...message, deliveryMode: 'steer' }, true)).toBe('已投递');

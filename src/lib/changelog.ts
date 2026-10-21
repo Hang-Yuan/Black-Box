@@ -25,11 +25,13 @@ export const CHANGELOG: ChangelogEntry[] = [
         '跨会话任务可直接回传进度、阻碍和结果，无需再次批准回信',
         '回信关联原消息并自动送回来源会话，重复提交保留同一回执',
         '关联卡片区分已收到回信、回信待投递和对方最新动态',
+        '会话卡片跟随实际发送消息的那条回复，继续聊天和重载历史时保持原位置',
       ],
       en: [
         'Report peer-task progress, blockers and results without asking for another approval',
         'Replies link to the original request and return to its source; retries retain the same receipt',
         'Conversation cards distinguish received replies, pending returns and local peer activity',
+        'Conversation cards stay with the answer that sent each message, including after later turns and history reload',
       ],
     },
   },
