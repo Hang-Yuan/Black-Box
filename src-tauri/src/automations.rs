@@ -420,21 +420,18 @@ struct AutomationExecutionError {
     trace: Vec<AutomationTraceEvent>,
     output: String,
     recoverable_stall: bool,
-    recoverable_turn_limit: bool,
 }
 
 /// One lifetime for the whole run, including recovery and completion review.
 /// A cancellation remains latched between child processes; neither a compact
-/// nor a resume grants a new explicitly configured deadline or task-turn budget.
-/// Productive runs have no default wall-clock cutoff.
+/// nor a resume grants a new explicitly configured deadline.
+/// Productive runs have no default wall-clock cutoff or task-turn cap.
 struct AutomationRunControl {
     run_id: String,
     deadline: Option<tokio::time::Instant>,
     cancel: watch::Receiver<bool>,
     contract: Option<run_contract::RunContract>,
-    remaining_turns: u64,
     stall_recoveries: usize,
-    turn_recoveries: usize,
 }
 
 impl AutomationRunControl {
@@ -463,9 +460,7 @@ impl AutomationRunControl {
             deadline,
             cancel,
             contract: None,
-            remaining_turns: 720,
             stall_recoveries: 0,
-            turn_recoveries: 0,
         })
     }
 
@@ -514,7 +509,6 @@ impl AutomationExecutionError {
             trace: Vec::new(),
             output: String::new(),
             recoverable_stall: false,
-            recoverable_turn_limit: false,
         }
     }
 }
@@ -553,7 +547,7 @@ fn configured_automation_timeout(value: Option<&str>) -> Option<Duration> {
 
 fn automation_timeout() -> Option<Duration> {
     // An explicit operator/test override remains available. Unset or zero
-    // means no total deadline; inactivity, cancellation and turn budgets remain.
+    // means no total deadline; inactivity detection and cancellation remain.
     configured_automation_timeout(
         std::env::var("BLACKBOX_AUTOMATION_TIMEOUT_SECS")
             .ok()
@@ -3462,7 +3456,6 @@ fn automation_prompt(
 
 const AUTOMATION_COMPLETION_RECOVERY_LIMIT: usize = 3;
 const AUTOMATION_STALL_RECOVERY_LIMIT: usize = 2;
-const AUTOMATION_TURN_RECOVERY_LIMIT: usize = 2;
 
 fn automation_completion_recovery_prompt(
     definition: &AutomationDefinition,
@@ -3482,17 +3475,6 @@ fn automation_stall_recovery_prompt(definition: &AutomationDefinition, attempt: 
         id = definition.id,
         limit = AUTOMATION_STALL_RECOVERY_LIMIT,
     )
-}
-
-fn root_terminal_result(stdout: &str) -> Option<Value> {
-    stdout
-        .lines()
-        .rev()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|event| {
-            event.get("type").and_then(Value::as_str) == Some("result")
-                && event.get("parent_tool_use_id").is_none_or(Value::is_null)
-        })
 }
 
 fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, AutomationExecutionError> {
@@ -3521,7 +3503,6 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
     let mut agent_kinds = HashMap::<String, String>::new();
     let mut final_output = None;
     let mut final_error = None;
-    let mut recoverable_turn_limit = false;
     let mut last_api_error = None;
     let mut last_compact_error = None;
     let mut session_id = None;
@@ -3868,7 +3849,7 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
                 {
-                    recoverable_turn_limit =
+                    let reached_turn_limit =
                         event.get("subtype").and_then(Value::as_str) == Some("error_max_turns");
                     let errors = event
                         .get("errors")
@@ -3889,8 +3870,8 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
                             .or_else(|| last_compact_error.clone())
                             .or_else(|| last_api_error.clone())
                             .unwrap_or_else(|| {
-                                if recoverable_turn_limit {
-                                    "Claude reached the per-invocation turn limit".to_string()
+                                if reached_turn_limit {
+                                    "Claude reported a turn limit; Black Box does not set a task-turn limit".to_string()
                                 } else {
                                     "Claude reported an error".to_string()
                                 }
@@ -3901,7 +3882,6 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
                     final_error = None;
                     last_api_error = None;
                     last_compact_error = None;
-                    recoverable_turn_limit = false;
                 }
             }
             _ => {}
@@ -3914,7 +3894,6 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
             trace,
             output: String::new(),
             recoverable_stall: false,
-            recoverable_turn_limit,
         });
     }
     match final_output {
@@ -3932,7 +3911,6 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
             trace,
             output: String::new(),
             recoverable_stall: false,
-            recoverable_turn_limit: false,
         }),
     }
 }
@@ -3976,6 +3954,15 @@ fn automation_trigger(scheduled_at: Option<i64>) -> &'static str {
     }
 }
 
+fn append_automation_turn_limit(args: &mut Vec<String>, review_only: bool) {
+    // The task, including recovery invocations, stays in one native session
+    // until it finishes or the progress/cancellation guards stop it. Only the
+    // separate tool-free completion reviewer has a one-turn allowance.
+    if review_only {
+        args.extend(["--max-turns".to_string(), "1".to_string()]);
+    }
+}
+
 async fn invoke_claude(
     definition: &AutomationDefinition,
     scheduled_at: Option<i64>,
@@ -3987,16 +3974,6 @@ async fn invoke_claude(
     review_only: bool,
 ) -> Result<AutomationExecution, AutomationExecutionError> {
     let _ = control.remaining_time()?;
-    if !review_only && control.remaining_turns == 0 {
-        return Err(AutomationExecutionError::new(
-            "Scheduled task exhausted its total 720-turn budget",
-        ));
-    }
-    let max_turns = if review_only {
-        1
-    } else {
-        control.remaining_turns.min(240)
-    };
     // Scheduled runs use the exact SDK execution kernel selected for ordinary
     // conversations. A second PATH resolver can silently launch another
     // Claude build with different protocol capabilities.
@@ -4057,9 +4034,8 @@ async fn invoke_claude(
         } else {
             "default".to_string()
         },
-        "--max-turns".to_string(),
-        max_turns.to_string(),
     ];
+    append_automation_turn_limit(&mut args, review_only);
     if review_only {
         args.extend([
             "--bare".to_string(),
@@ -4260,33 +4236,7 @@ async fn invoke_claude(
     cleanup_automation_security_settings(&security_settings_path);
     let stdout = String::from_utf8_lossy(&stdout).to_string();
     let stderr = String::from_utf8_lossy(&stderr).to_string();
-    let terminal = root_terminal_result(&stdout);
-    if !review_only {
-        // Without a trustworthy count (e.g. killed during compact), charge the
-        // full invocation allowance instead of allowing unbounded retries.
-        let used = terminal
-            .as_ref()
-            .and_then(|event| event.get("num_turns"))
-            .and_then(Value::as_u64)
-            .unwrap_or(max_turns)
-            .max(1)
-            .min(max_turns);
-        control.remaining_turns = control.remaining_turns.saturating_sub(used);
-    }
-    let mut parsed = parse_stream_execution(&stdout);
-    if let Err(error) = &mut parsed {
-        if error.recoverable_turn_limit
-            && terminal
-                .as_ref()
-                .and_then(|event| event.get("session_id"))
-                .and_then(Value::as_str)
-                != Some(session_target.session_id.as_str())
-        {
-            error.recoverable_turn_limit = false;
-            error.message =
-                "Turn-limit result did not verify this run's durable session".to_string();
-        }
-    }
+    let parsed = parse_stream_execution(&stdout);
     let status = match wait_result {
         Ok(status) => status,
         Err(failure) => {
@@ -4299,7 +4249,6 @@ async fn invoke_claude(
                 trace,
                 output,
                 recoverable_stall: failure.is_recoverable_stall(),
-                recoverable_turn_limit: false,
             });
         }
     };
@@ -4317,7 +4266,6 @@ async fn invoke_claude(
             trace: execution.trace,
             output: execution.output,
             recoverable_stall: false,
-            recoverable_turn_limit: false,
         });
     }
     Ok(execution)
@@ -4358,7 +4306,6 @@ fn automation_exit_error(
         trace,
         output,
         recoverable_stall: false,
-        recoverable_turn_limit: false,
     }
 }
 
@@ -4619,7 +4566,7 @@ async fn execute_automation_session(
         )
         .await;
         let mut execution = match result {
-            Err(mut error) => {
+            Err(error) => {
                 let next_prompt = if definition.kind != "cron" {
                     None
                 } else if error.recoverable_stall
@@ -4630,16 +4577,6 @@ async fn execute_automation_session(
                         definition,
                         control.stall_recoveries,
                     ))
-                } else if error.recoverable_turn_limit
-                    && control.turn_recoveries < AUTOMATION_TURN_RECOVERY_LIMIT
-                {
-                    control.turn_recoveries += 1;
-                    Some(format!(
-                        "The previous CLI invocation reached its 240-turn allowance. Continue the SAME durable session and frozen original task (continuation {}/{}). \
-                         Inspect existing results before acting. Preserve completed effects, reconcile indeterminate calls, and finish the outstanding requirements. \
-                         Do not restart the task or repeat a successful write. Any explicitly configured run deadline and the 720-turn budget still apply.\n{}",
-                        control.turn_recoveries, AUTOMATION_TURN_RECOVERY_LIMIT,
-                        automation_completion_recovery_prompt(definition, 1)))
                 } else {
                     None
                 };
@@ -4651,13 +4588,6 @@ async fn execute_automation_session(
                     });
                     prompt = Some(next_prompt);
                     continue;
-                }
-                if error.recoverable_turn_limit && definition.kind == "cron" {
-                    error.message = format!(
-                        "Scheduled task stopped after {} same-session turn-limit continuations (720 total task turns maximum): {}",
-                        control.turn_recoveries, error.message
-                    );
-                    error.recoverable_turn_limit = false;
                 }
                 return Err(with_execution_history(error, history));
             }
@@ -6889,27 +6819,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_root_native_turn_limit_can_trigger_automatic_continuation() {
+    fn a_native_turn_limit_is_reported_without_retrying_a_productive_session() {
         let terminal = r#"{"type":"result","session_id":"same-session","subtype":"error_max_turns","is_error":true,"num_turns":241}"#;
         let error = parse_stream_execution(terminal).unwrap_err();
-        assert!(error.recoverable_turn_limit);
         assert!(!error.recoverable_stall);
-        assert!(automation_exit_error(Some(1), Err(error), "model warning").recoverable_turn_limit);
-        let ordinary = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"tool text says error_max_turns"}"#;
-        assert!(
-            !parse_stream_execution(ordinary)
-                .unwrap_err()
-                .recoverable_turn_limit
-        );
+        assert!(automation_exit_error(Some(1), Err(error), "model warning")
+            .message
+            .contains("Black Box does not set a task-turn limit"));
         let child_then_parent = concat!(
             "{\"type\":\"result\",\"parent_tool_use_id\":\"child\",\"subtype\":\"error_max_turns\",\"is_error\":true}\n",
             "{\"type\":\"result\",\"session_id\":\"root\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}"
         );
         assert_eq!(
-            root_terminal_result(child_then_parent).unwrap()["session_id"],
-            "root"
+            parse_stream_execution(child_then_parent)
+                .unwrap()
+                .session_id
+                .as_deref(),
+            Some("root")
         );
-        assert!(parse_stream_execution(child_then_parent).is_ok());
+    }
+
+    #[test]
+    fn task_and_recovery_invocations_have_no_turn_cap_but_review_stays_bounded() {
+        let mut initial = vec!["--session-id".to_string(), "task-session".to_string()];
+        append_automation_turn_limit(&mut initial, false);
+        assert_eq!(initial, ["--session-id", "task-session"]);
+        let mut recovery = vec!["--resume".to_string(), "task-session".to_string()];
+        append_automation_turn_limit(&mut recovery, false);
+        assert_eq!(recovery, ["--resume", "task-session"]);
+        let mut review = vec!["--tools".to_string(), String::new()];
+        append_automation_turn_limit(&mut review, true);
+        assert_eq!(review, ["--tools", "", "--max-turns", "1"]);
+    }
+
+    #[test]
+    fn successful_native_result_above_former_total_turn_limit_remains_successful() {
+        let execution = parse_stream_execution(
+            r#"{"type":"result","session_id":"same-session","subtype":"success","is_error":false,"num_turns":1001,"result":"Done"}"#,
+        ).unwrap();
+        assert_eq!(execution.session_id.as_deref(), Some("same-session"));
+        assert_eq!(execution.output, "Done");
     }
 
     #[tokio::test]
@@ -6970,7 +6919,6 @@ mod tests {
         tokio::time::advance(Duration::from_secs(2 * 60 * 60)).await;
         assert_eq!(control.remaining_time().unwrap(), None);
         assert!(!waiter.is_finished());
-        assert_eq!(control.remaining_turns, 720);
         run_cancellations()
             .lock()
             .unwrap()

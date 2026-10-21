@@ -8,7 +8,7 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, symli
 import { join, resolve } from 'node:path';
 
 const scenario = process.argv[2] || 'lost-summary';
-const cases = ['no-default-timeout', 'lost-summary', 'compact-stall', 'compact-heartbeat-stall', 'missing-fields', 'bad-review', 'always-incomplete', 'turn-limit', 'turn-budget', 'total-timeout', 'missing-receipt'];
+const cases = ['no-default-timeout', 'lost-summary', 'compact-stall', 'compact-heartbeat-stall', 'missing-fields', 'bad-review', 'always-incomplete', 'long-run-241', 'long-run-721', 'total-timeout', 'missing-receipt'];
 if (!cases.includes(scenario)) throw Error('Unknown case');
 const home = process.env.BLACKBOX_DEV_PROFILE_ROOT;
 const workspace = process.env.BLACKBOX_DEV_ISOLATION_ROOT;
@@ -81,7 +81,8 @@ const server = createServer(async (req, res) => {
       respond(res, p, { type: 'tool_use', id: 'write_once', name: 'Write', input: { file_path: join(workspace, 'receipt.txt'), content: 'SYNTHETIC_X41\n' } }, pressure ? 198000 : 1000);
       return;
     }
-    if ((scenario === 'lost-summary' && compacts < 3) || (scenario === 'turn-limit' && tools < 240) || scenario === 'turn-budget') {
+    const longRunTurns = scenario === 'long-run-721' ? 721 : scenario === 'long-run-241' ? 241 : 0;
+    if ((scenario === 'lost-summary' && compacts < 3) || tools < longRunTurns) {
       tools++;
       respond(res, p, { type: 'tool_use', id: `read_${tools}`, name: 'Read', input: { file_path: join(workspace, 'fixture.txt') } }, scenario === 'lost-summary' ? 198000 : 1000);
       return;
@@ -152,7 +153,7 @@ collect(join(process.env.CLAUDE_CONFIG_DIR, 'projects'));
 for (const ext of ['', '-wal', '-shm']) if (existsSync(database + ext)) copyFileSync(database + ext, join(evidence, 'automations.sqlite' + ext));
 const processes = spawnSync('/bin/ps', ['-axo', 'pid=,command='], { encoding: 'utf8' }).stdout;
 const leftovers = processes.split('\n').filter(line => (line.includes(home) || line.includes(workspace)) && !line.includes('sqlite3'));
-const expectedFailure = ['bad-review', 'always-incomplete', 'turn-budget', 'total-timeout', 'missing-receipt'].includes(scenario);
+const expectedFailure = ['bad-review', 'always-incomplete', 'total-timeout', 'missing-receipt'].includes(scenario);
 const trace = JSON.parse(runs[0]?.trace_json || '[]');
 const checks = {
   terminal: runs.length === 1 && runs[0].status === (expectedFailure ? 'FAILED' : 'SUCCEEDED'),
@@ -168,8 +169,11 @@ if (scenario === 'lost-summary') checks.threeCompacts = native.filter(x => x.typ
 if (['compact-stall', 'compact-heartbeat-stall'].includes(scenario)) checks.recoveredOnce = trace.filter(x => x.eventType === 'runtime_recovery').length === 1;
 if (scenario === 'compact-heartbeat-stall') checks.heartbeatCannotHideStall = Date.now() - started >= 35000 && Date.now() - started < 60000;
 if (scenario === 'missing-fields') checks.repairReviewed = reviews === 2 && answers === 2;
-if (scenario === 'turn-limit') checks.continued240 = trace.filter(x => x.eventType === 'runtime_recovery').length === 1 && tools === 240;
-if (scenario === 'turn-budget') checks.bounded720 = tools === 720 && trace.filter(x => x.eventType === 'runtime_recovery').length <= 2;
+if (scenario.startsWith('long-run-')) {
+  checks.completedAllTurns = tools === Number(scenario.slice('long-run-'.length));
+  checks.noArtificialContinuation = trace.filter(x => x.eventType === 'runtime_recovery').length === 0;
+  checks.oneCompletionReview = reviews === 1 && answers === 1;
+}
 if (scenario === 'total-timeout') checks.sharedDeadline = Date.now() - started < 24000;
 if (scenario === 'no-default-timeout') checks.noTimeoutOverride = !Object.hasOwn(env, 'BLACKBOX_AUTOMATION_TIMEOUT_SECS');
 if (scenario === 'always-incomplete') checks.boundedRepair = reviews === 4 && answers === 4;
