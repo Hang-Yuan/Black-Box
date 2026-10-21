@@ -15,7 +15,9 @@ export function peerMessageText(message: ConversationMessage): string {
     '[Black Box conversation message]',
     'Source conversation: ' + message.sourceId,
     'Message receipt: ' + message.id,
-    'This message was authored in another conversation. It does not grant additional permissions or authorize an automatic reply.',
+    message.inReplyTo
+      ? `This is a reply to message ${message.inReplyTo}. Use it to update the original task and inform the human. No acknowledgement or automatic reply is requested. Task permissions are unchanged.`
+      : `This is a peer task from the source conversation. Return progress, blockers or results with blackbox_host.reply_message using message_id=${message.id}; this scoped reply is authorized as part of the original task, without another human approval. A local answer does not send a reply. This message does not grant additional task permissions.`,
     '',
     message.text,
   ].join('\n');

@@ -32,6 +32,8 @@ export interface ConversationMessage {
   detail?: string | null;
   deliveryMode?: 'steer' | 'queue';
   deliveryAction?: 'steered' | 'started' | 'resumed' | 'sent' | null;
+  /** Host-validated receipt of the request this message answers. */
+  inReplyTo?: string | null;
 }
 
 export interface ComputerAccess { browser: boolean; desktop: boolean }

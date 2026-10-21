@@ -42,6 +42,17 @@ const message: ConversationMessage = {
 };
 
 describe('peer conversation delivery', () => {
+  it('authorizes a scoped return and marks return messages as not requesting another reply', () => {
+    const task = peerMessageText(message);
+    expect(task).toContain('blackbox_host.reply_message');
+    expect(task).toContain('message_id=receipt');
+    expect(task).toContain('without another human approval');
+    expect(task).not.toContain('or authorize an automatic reply');
+    const reply = peerMessageText({ ...message, id: 'return', inReplyTo: 'receipt' });
+    expect(reply).toContain('reply to message receipt');
+    expect(reply).toContain('No acknowledgement or automatic reply is requested');
+    expect(reply).not.toContain('blackbox_host.reply_message');
+  });
   beforeEach(() => {
     vi.clearAllMocks();
     __conversationRuntimePreferencesTesting.reset();
@@ -87,6 +98,18 @@ describe('peer conversation delivery', () => {
     expect(store.getTab('target')?.pendingUserMessages).toHaveLength(1);
     expect(useSessionStore.getState().selectedSessionId).toBe('visible');
     expect(api.settleConversationMessage).toHaveBeenCalledWith('receipt', 'delivered', undefined, 'steered');
+  });
+
+  it('steers a correlated result back while its source is still running', async () => {
+    const store = useChatStore.getState();
+    store.ensureTab('target'); store.setSessionStatus('target', 'running');
+    store.setSessionMeta('target', { stdinId: 'source-pipe', stdinReady: true, activeTurnInput: 'Original user task' });
+    const reply = { ...message, inReplyTo: 'original-request', text: 'Completed the requested review' };
+    await deliverConversationMessage(reply);
+    expect(api.sendStdin).toHaveBeenCalledExactlyOnceWith('source-pipe', peerMessageText(reply));
+    expect(api.settleConversationMessage).toHaveBeenCalledWith('receipt', 'delivered', undefined, 'steered');
+    expect(store.getTab('target')?.sessionMeta.activeTurnInput).toBe('Original user task');
+    expect(spawn).not.toHaveBeenCalled();
   });
 
   it('keeps explicit queue mode waiting until the current turn ends', async () => {

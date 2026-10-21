@@ -48,6 +48,16 @@ describe('conversation message disclosures', () => {
     expect(html).not.toContain('TAIL_END');
   });
 
+  it('keeps correlated replies collapsed without exposing the delivery policy', () => {
+    const content = peerMessageText({ id: receipt, sourceId: source, targetId: 'target',
+      text: 'Returned result', status: 'delivered', createdAt: 1, inReplyTo: source });
+    const html = renderToStaticMarkup(<MessageBubble message={message(content)} />);
+    expect(html).toContain('data-testid="peer-message"');
+    expect(html).toContain('Returned result');
+    expect(html).not.toContain('No acknowledgement');
+    expect(html).not.toContain('Message receipt');
+  });
+
   it('shows originals while placing generated crops inside a closed disclosure', () => {
     const crop = '/workspace/.blackbox/tmp/named-detail-1-x0-y0_17923131058771.png';
     const parsed = parseUserMessageContent(`Look\n\n[Attached files]\n/Desktop/named.png\nRead the original for layout. For small text, read only the relevant original-resolution detail crops (source x/y coordinates in filenames):\n${crop}`);

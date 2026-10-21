@@ -16,6 +16,15 @@ pub(crate) struct ConversationMessage {
     pub detail: Option<String>,
     pub delivery_mode: String,
     pub delivery_action: Option<String>,
+    pub in_reply_to: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConversationReceipt {
+    #[serde(flatten)]
+    pub message: ConversationMessage,
+    pub replies: Vec<ConversationMessage>,
 }
 
 pub(crate) fn open_at(path: &Path) -> Result<Connection, String> {
@@ -83,6 +92,22 @@ pub(crate) fn open_at(path: &Path) -> Result<Connection, String> {
             )
             .map_err(|e| e.to_string())?;
     }
+    let has_reply: bool = migration.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peer_messages') WHERE name='in_reply_to')",
+        [], |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !has_reply {
+        // Historical reverse-direction messages do not prove which task was answered.
+        migration
+            .execute("ALTER TABLE peer_messages ADD COLUMN in_reply_to TEXT", [])
+            .map_err(|e| e.to_string())?;
+    }
+    migration
+        .execute(
+            "CREATE INDEX IF NOT EXISTS peer_replies ON peer_messages(in_reply_to)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
     migration.commit().map_err(|e| e.to_string())?;
     // Internal peer messages no longer need a second approval. Preserve each
     // receipt and its ordering while releasing only the old approval backlog.
@@ -110,12 +135,13 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationMessage> {
         detail: row.get(6)?,
         delivery_mode: row.get(7)?,
         delivery_action: row.get(8)?,
+        in_reply_to: row.get(9)?,
     })
 }
 
 fn lookup(db: &Connection, id: &str) -> Result<ConversationMessage, String> {
     db.query_row(
-        "SELECT id,source_id,target_id,text,status,created_at,detail,delivery_mode,delivery_action FROM peer_messages WHERE id=?1",
+        "SELECT id,source_id,target_id,text,status,created_at,detail,delivery_mode,delivery_action,in_reply_to FROM peer_messages WHERE id=?1",
         [id], decode,
     ).map_err(|e| e.to_string())
 }
@@ -144,6 +170,18 @@ pub(crate) fn enqueue_in_transaction(
     key: &str,
     mode: &str,
 ) -> Result<ConversationMessage, String> {
+    enqueue_related_in_transaction(tx, source, target, text, key, mode, None)
+}
+
+fn enqueue_related_in_transaction(
+    tx: &Connection,
+    source: &str,
+    target: &str,
+    text: &str,
+    key: &str,
+    mode: &str,
+    in_reply_to: Option<&str>,
+) -> Result<ConversationMessage, String> {
     if !["steer", "queue"].contains(&mode) {
         return Err("Invalid delivery mode".into());
     }
@@ -165,7 +203,11 @@ pub(crate) fn enqueue_in_transaction(
     );
     if let Ok(id) = existing {
         let old = lookup(&tx, &id)?;
-        if old.target_id != target || old.text != text || old.delivery_mode != mode {
+        if old.target_id != target
+            || old.text != text
+            || old.delivery_mode != mode
+            || old.in_reply_to.as_deref() != in_reply_to
+        {
             return Err("Client message key already belongs to different content".into());
         }
         return Ok(old);
@@ -183,9 +225,9 @@ pub(crate) fn enqueue_in_transaction(
     }
     let id = uuid::Uuid::new_v4().to_string();
     tx.execute(
-        "INSERT INTO peer_messages (id,source_id,target_id,client_key,text,status,created_at,detail,delivery_mode)
-         VALUES (?1,?2,?3,?4,?5,'queued',?6,NULL,?7)",
-        params![id, source, target, key, text, now, mode],
+        "INSERT INTO peer_messages (id,source_id,target_id,client_key,text,status,created_at,detail,delivery_mode,in_reply_to)
+         VALUES (?1,?2,?3,?4,?5,'queued',?6,NULL,?7,?8)",
+        params![id, source, target, key, text, now, mode, in_reply_to],
     )
     .map_err(|e| e.to_string())?;
     lookup(tx, &id)
@@ -204,7 +246,7 @@ pub(crate) fn enqueue(
 pub(crate) fn list_at(db: &Connection) -> Result<Vec<ConversationMessage>, String> {
     let mut statement = db
         .prepare(
-            "SELECT id,source_id,target_id,text,status,created_at,detail,delivery_mode,delivery_action FROM peer_messages
+            "SELECT id,source_id,target_id,text,status,created_at,detail,delivery_mode,delivery_action,in_reply_to FROM peer_messages
          WHERE status IN ('queued','dispatching')
             OR id IN (SELECT id FROM peer_messages ORDER BY created_at DESC,rowid DESC LIMIT 200)
          ORDER BY created_at DESC, rowid DESC",
@@ -219,12 +261,64 @@ pub(crate) fn list_conversation_messages() -> Result<Vec<ConversationMessage>, S
     list_at(&open()?)
 }
 
-pub(crate) fn receipt(source: &str, id: &str) -> Result<ConversationMessage, String> {
-    let message = lookup(&open()?, id)?;
+pub(crate) fn receipt_at(
+    db: &Connection,
+    source: &str,
+    id: &str,
+) -> Result<ConversationReceipt, String> {
+    let message = lookup(db, id)?;
     if message.source_id != source && message.target_id != source {
         return Err("Message belongs to another conversation".into());
     }
-    Ok(message)
+    let mut stmt = db.prepare(
+        "SELECT id,source_id,target_id,text,status,created_at,detail,delivery_mode,delivery_action,in_reply_to
+         FROM peer_messages WHERE in_reply_to=?1 AND source_id=?2 AND target_id=?3 ORDER BY created_at,rowid"
+    ).map_err(|e| e.to_string())?;
+    let replies = stmt
+        .query_map(params![id, message.target_id, message.source_id], decode)
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(ConversationReceipt { message, replies })
+}
+
+pub(crate) fn receipt(source: &str, id: &str) -> Result<ConversationReceipt, String> {
+    receipt_at(&open()?, source, id)
+}
+
+// Route reports to the authenticated request's source, never to a model-supplied target.
+pub(crate) fn enqueue_reply_at(
+    db: &mut Connection,
+    source: &str,
+    parent_id: &str,
+    text: &str,
+    key: &str,
+) -> Result<ConversationMessage, String> {
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let parent = lookup(&tx, parent_id)?;
+    if parent.target_id != source {
+        return Err("Only the recipient can reply to this message".into());
+    }
+    if parent.in_reply_to.is_some() {
+        return Err("This is already a reply. Do not acknowledge replies automatically; a new task requires human direction.".into());
+    }
+    // A fast recipient can reply before the dispatcher has settled its input write.
+    if !matches!(parent.status.as_str(), "delivered" | "dispatching") {
+        return Err("The request has not been delivered; check its receipt before replying".into());
+    }
+    let reply = enqueue_related_in_transaction(
+        &tx,
+        source,
+        &parent.source_id,
+        text,
+        key,
+        "steer",
+        Some(parent_id),
+    )?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(reply)
 }
 
 pub(crate) fn claim_at(db: &Connection, id: &str) -> Result<bool, String> {
@@ -319,6 +413,85 @@ mod tests {
     use super::*;
     const A: &str = "10000000-0000-4000-8000-000000000001";
     const B: &str = "10000000-0000-4000-8000-000000000002";
+    const C: &str = "10000000-0000-4000-8000-000000000003";
+
+    #[test]
+    fn task_reply_round_trip_is_linked_durable_and_not_complete_while_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mailbox.sqlite");
+        let mut db = open_at(&path).unwrap();
+        let task = enqueue_at(&mut db, A, B, "Review fixture", "task", "steer").unwrap();
+        assert!(claim_at(&db, &task.id).unwrap());
+        settle_at(&db, &task.id, "delivered", None, Some("steered".into())).unwrap();
+        let reply = enqueue_reply_at(&mut db, B, &task.id, "Reviewed fixture", "result").unwrap();
+        assert_eq!(reply.source_id, B);
+        assert_eq!(reply.target_id, A);
+        assert_eq!(reply.in_reply_to.as_deref(), Some(task.id.as_str()));
+        assert_eq!(reply.delivery_mode, "steer");
+        let waiting = receipt_at(&db, A, &task.id).unwrap();
+        assert_eq!(waiting.message.status, "delivered");
+        assert_eq!(waiting.replies[0].status, "queued");
+        assert!(claim_at(&db, &reply.id).unwrap());
+        settle_at(&db, &reply.id, "delivered", None, Some("resumed".into())).unwrap();
+        drop(db);
+        let mut db = open_at(&path).unwrap();
+        let delivered = receipt_at(&db, A, &task.id).unwrap();
+        assert_eq!(delivered.replies.len(), 1);
+        assert_eq!(delivered.replies[0].status, "delivered");
+        let retry = enqueue_reply_at(&mut db, B, &task.id, "Reviewed fixture", "result").unwrap();
+        assert_eq!(retry.id, reply.id);
+        assert_eq!(retry.status, "delivered");
+        assert!(!claim_at(&db, &retry.id).unwrap());
+        assert!(enqueue_reply_at(&mut db, A, &reply.id, "thanks", "ping-pong").is_err());
+        assert!(receipt_at(&db, C, &task.id).is_err());
+        assert_eq!(list_at(&db).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn reply_scope_cannot_be_forged_or_retargeted_by_reusing_a_client_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_at(&dir.path().join("mailbox.sqlite")).unwrap();
+        let task = enqueue_at(&mut db, A, B, "one", "one", "steer").unwrap();
+        let other = enqueue_at(&mut db, A, B, "two", "two", "steer").unwrap();
+        for id in [&task.id, &other.id] {
+            assert!(claim_at(&db, id).unwrap());
+            settle_at(&db, id, "delivered", None, Some("sent".into())).unwrap();
+        }
+        assert!(enqueue_reply_at(&mut db, C, &task.id, "wrong recipient", "x").is_err());
+        assert!(enqueue_reply_at(&mut db, A, &task.id, "self", "x").is_err());
+        assert!(enqueue_reply_at(&mut db, B, "invented", "unknown", "x").is_err());
+        enqueue_reply_at(&mut db, B, &task.id, "done", "result").unwrap();
+        assert!(enqueue_reply_at(&mut db, B, &other.id, "done", "result").is_err());
+        assert!(enqueue_reply_at(&mut db, B, &task.id, "changed", "result").is_err());
+        assert!(enqueue_at(&mut db, B, A, "done", "result", "steer").is_err());
+        assert!(receipt_at(&db, A, &other.id).unwrap().replies.is_empty());
+    }
+
+    #[test]
+    fn reply_accepts_input_settlement_race_but_not_undelivered_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_at(&dir.path().join("mailbox.sqlite")).unwrap();
+        for status in [
+            "queued",
+            "failed",
+            "uncertain",
+            "cancelled",
+            "dispatching",
+            "delivered",
+        ] {
+            let task = enqueue_at(&mut db, A, B, status, status, "steer").unwrap();
+            db.execute(
+                "UPDATE peer_messages SET status=?1 WHERE id=?2",
+                params![status, task.id],
+            )
+            .unwrap();
+            assert_eq!(
+                enqueue_reply_at(&mut db, B, &task.id, "report", status).is_ok(),
+                matches!(status, "dispatching" | "delivered"),
+                "{status}"
+            );
+        }
+    }
 
     #[test]
     fn idempotency_survives_reopen_and_rejects_changed_content() {
@@ -447,6 +620,7 @@ mod tests {
         assert_eq!(messages[0].status, "delivered");
         assert_eq!(messages[0].delivery_mode, "steer");
         assert_eq!(messages[0].delivery_action, None);
+        assert_eq!(messages[0].in_reply_to, None);
         assert!(!claim_at(&db, "old").unwrap());
     }
 

@@ -8,8 +8,9 @@ import { conversationMessageStatus } from '../../lib/conversation-message-status
 import type { ConversationMessage, SessionListItem } from '../../lib/tauri-bridge';
 
 export function conversationLinkState(message: ConversationMessage, session: SessionListItem | undefined,
-  tab: TabSession | undefined, zh: boolean): { label: string; preview: string } {
+  tab: TabSession | undefined, zh: boolean, receipts: ConversationMessage[] = []): { label: string; preview: string } {
   const label = (cn: string, en: string) => ({ label: zh ? cn : en, preview: '' });
+  const preview = (text: string) => text.replace(/\s+/g, ' ').trim().slice(0, 180);
   if (!session) return label('会话不可用', 'Conversation unavailable');
   if (message.status === 'failed') return label('未投递', 'Not delivered');
   if (message.status === 'uncertain') return label('投递结果待核实', 'Check delivery outcome');
@@ -18,13 +19,28 @@ export function conversationLinkState(message: ConversationMessage, session: Ses
     ? label('排队中', 'Queued')
     : isSessionBusy(tab?.sessionStatus) ? label('等待接收引导', 'Waiting to steer') : label('等待启动', 'Waiting to start');
   if (message.status === 'dispatching') return label('投递中', 'Delivering');
+  if (message.inReplyTo) return label('回信已投递', 'Reply delivered');
+  // A local final answer can be for another task. Only a reverse delivery
+  // receipt proves that text was sent back to this conversation.
+  const incoming = [...receipts].sort((a, b) => b.createdAt - a.createdAt)
+    .filter((r) => r.sourceId === message.targetId && r.targetId === message.sourceId);
+  const linkedReply = incoming.find((r) => r.inReplyTo === message.id);
+  if (linkedReply) {
+    if (linkedReply.status === 'delivered') return { ...label('已收到回信', 'Reply received'), preview: preview(linkedReply.text) };
+    if (linkedReply.status === 'queued' || linkedReply.status === 'dispatching') return label('对方回信待投递', 'Reply awaiting delivery');
+    if (linkedReply.status === 'uncertain') return label('回信投递待核实', 'Check reply delivery');
+    if (linkedReply.status === 'failed') return label('回信投递失败', 'Reply delivery failed');
+    if (linkedReply.status === 'cancelled') return label('回信已取消', 'Reply cancelled');
+  }
+  const unlinkedMessage = incoming.find((r) => !r.inReplyTo && r.status === 'delivered' && r.createdAt >= message.createdAt);
+  if (unlinkedMessage) return { ...label('收到对方消息 · 未关联此任务', 'Peer message received · not linked to this task'), preview: preview(unlinkedMessage.text) };
   if (tab?.waitingFor) return label('待你处理', 'Needs your attention');
   if (isSessionBusy(tab?.sessionStatus)) return label('处理中', 'Working');
   if (tab?.sessionStatus === 'error') return label('运行遇到错误', 'Run encountered an error');
   if (tab?.sessionStatus === 'stopped') return label('已停止', 'Stopped');
   const reply = tab && [...tab.messages].reverse().find((m) => isUnreadReplyCandidate(m) && m.timestamp >= message.createdAt);
-  if (reply) return { ...label('已回复', 'Replied'), preview: reply.content.replace(/\s+/g, ' ').trim().slice(0, 180) };
-  if ((session.latestReply?.at ?? 0) >= message.createdAt) return label('有回复，点击查看', 'Reply available · open to read');
+  if (reply) return { ...label('对方最新动态 · 暂无回信记录', 'Latest peer activity · no reply receipt'), preview: preview(reply.content) };
+  if ((session.latestReply?.at ?? 0) >= message.createdAt) return label('对方有新动态 · 暂无回信记录', 'New peer activity · no reply receipt');
   return { label: conversationMessageStatus(message, zh) + (zh ? '，等待回复' : ' · waiting for reply'), preview: '' };
 }
 
@@ -47,7 +63,7 @@ export function ConversationLinks({ sourceId }: { sourceId: string | null }) {
     className="my-3 overflow-hidden rounded-xl border border-border-subtle bg-bg-secondary/50 divide-y divide-border-subtle">
     {(expanded ? links : links.slice(0, 4)).map((message) => {
       const session = sessions.find((s) => s.id === message.targetId);
-      const state = conversationLinkState(message, session, tabs.get(message.targetId), zh);
+      const state = conversationLinkState(message, session, tabs.get(message.targetId), zh, messages);
       const title = names[message.targetId] || session?.preview || (zh ? '新会话' : 'New conversation');
       return <button key={message.targetId} data-conversation-target={message.targetId}
         type="button" disabled={!session} aria-label={(zh ? '打开会话：' : 'Open conversation: ') + title}
@@ -62,9 +78,10 @@ export function ConversationLinks({ sourceId }: { sourceId: string | null }) {
         </svg>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium text-text-primary">{title}</span>
-          <span className="block truncate text-xs text-text-secondary" title={state.preview || state.label}>
-            {state.preview || state.label}
+          <span className="block truncate text-xs text-text-secondary" title={state.label}>
+            {state.label}
           </span>
+          {state.preview && <span className="block truncate text-xs text-text-tertiary" title={state.preview}>{state.preview}</span>}
         </span>
         <span aria-hidden className="shrink-0 text-text-tertiary">↗</span>
       </button>;

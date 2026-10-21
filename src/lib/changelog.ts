@@ -19,6 +19,21 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.94', date: '2026-10-22',
+    highlights: {
+      zh: [
+        '跨会话任务可直接回传进度、阻碍和结果，无需再次批准回信',
+        '回信关联原消息并自动送回来源会话，重复提交保留同一回执',
+        '关联卡片区分已收到回信、回信待投递和对方最新动态',
+      ],
+      en: [
+        'Report peer-task progress, blockers and results without asking for another approval',
+        'Replies link to the original request and return to its source; retries retain the same receipt',
+        'Conversation cards distinguish received replies, pending returns and local peer activity',
+      ],
+    },
+  },
+  {
     version: '0.14.93', date: '2026-10-22',
     highlights: {
       zh: [

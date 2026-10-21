@@ -37,13 +37,45 @@ describe('compact linked conversations', () => {
       { role: 'assistant', type: 'thinking', content: 'PRIVATE', timestamp: 102 },
       { role: 'assistant', type: 'text', content: 'Progress chatter', timestamp: 103 },
     ];
-    expect(conversationLinkState(message, session, tab, true)).toEqual({ label: '已回复', preview: 'Final answer' });
+    expect(conversationLinkState(message, session, tab, true)).toEqual({ label: '对方最新动态 · 暂无回信记录', preview: 'Final answer' });
     expect(conversationLinkState({ ...message, status: 'uncertain' }, session, tab, true).preview).toBe('');
     fixture.tabs.set('target', tab);
     const html = renderToStaticMarkup(<ConversationLinks sourceId="source" />);
     expect(html).toContain('Final answer');
+    expect(html).toContain('暂无回信记录');
     expect(html).not.toContain('PRIVATE');
     expect(html).not.toContain('Progress chatter');
+  });
+  it('shows a linked delivered reply even when a later local answer exists or the peer is busy', () => {
+    const tab: any = { sessionStatus: 'running', messages: [{ role: 'assistant', type: 'text',
+      content: '01:46 local answer', isFinalResponse: true, timestamp: 200 }] };
+    const reply: ConversationMessage = { ...message, id: 'reply', sourceId: 'target', targetId: 'source',
+      text: '01:10 returned result', inReplyTo: 'r', createdAt: 120 };
+    expect(conversationLinkState(message, session, tab, true, [reply])).toEqual({ label: '已收到回信', preview: reply.text });
+    fixture.tabs.set('target', tab); fixture.messages.push(reply);
+    const html = renderToStaticMarkup(<ConversationLinks sourceId="source" />);
+    expect(html).toContain('已收到回信');
+    expect(html).toContain('01:10 returned result');
+    expect(html).not.toContain('01:46 local answer');
+  });
+  it.each([
+    ['queued', '对方回信待投递'], ['dispatching', '对方回信待投递'],
+    ['uncertain', '回信投递待核实'], ['failed', '回信投递失败'], ['cancelled', '回信已取消'],
+  ] as const)('does not present a %s return as received', (status, label) => {
+    const reply = { ...message, id: 'return', sourceId: 'target', targetId: 'source', inReplyTo: 'r', status };
+    expect(conversationLinkState(message, session, undefined, true, [reply])).toEqual({ label, preview: '' });
+  });
+  it('does not attribute another request’s reply or another conversation’s message to this request', () => {
+    const otherReply = { ...message, id: 'return', sourceId: 'target', targetId: 'source', inReplyTo: 'different-task' };
+    const wrongSource = { ...otherReply, sourceId: 'third-party', inReplyTo: 'r' };
+    expect(conversationLinkState(message, session, undefined, true, [otherReply, wrongSource]).label).toBe('已投递，等待回复');
+  });
+  it('keeps historical unlinked return messages visible without inventing a task correlation', () => {
+    const reverseMessage = { ...message, id: 'old-return', sourceId: 'target', targetId: 'source', createdAt: 110, text: 'Legacy return' };
+    expect(conversationLinkState(message, session, undefined, true, [reverseMessage])).toEqual({
+      label: '收到对方消息 · 未关联此任务', preview: 'Legacy return',
+    });
+    expect(conversationLinkState({ ...message, inReplyTo: 'parent' }, session, undefined, true).label).toBe('回信已投递');
   });
   it('ignores unrelated receipts and replies preceding the request', () => {
     expect(renderToStaticMarkup(<ConversationLinks sourceId="unrelated" />)).toBe('');
