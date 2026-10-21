@@ -19,6 +19,23 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.93', date: '2026-10-22',
+    highlights: {
+      zh: [
+        '会话可以直接创建并启动另一个会话，空白会话也能接收消息',
+        '跨会话消息默认引导正在执行的任务；等待审批或压缩时保留排队，回执显示实际送达方式',
+        '相关会话显示为可点击卡片，查看运行状态、最新回复并直接跳转',
+        '排程执行取消单次 240 轮和累计 720 轮限制，保留无进展检测、用户取消和完成核验',
+      ],
+      en: [
+        'Create and start another conversation directly, including conversations with no prior messages',
+        'Peer messages steer active tasks by default, wait during approval or compaction, and report how they were delivered',
+        'Open related conversations from cards showing their status and latest reply',
+        'Scheduled execution has no 240-turn or 720-turn cap; inactivity checks, cancellation and completion verification remain active',
+      ],
+    },
+  },
+  {
     version: '0.14.92', date: '2026-10-21',
     highlights: {
       zh: [

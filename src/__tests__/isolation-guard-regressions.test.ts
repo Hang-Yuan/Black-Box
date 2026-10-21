@@ -117,7 +117,7 @@ describe('isolated smoke workspace guard', () => {
     );
   });
 
-  it('routes every native smoke entrypoint through the cleanup wrapper', () => {
+  it('routes app smoke entrypoints through the wrapper and isolates the standalone CLI probe', () => {
     const scriptsDir = resolve(import.meta.dirname, '../../scripts');
     const packageJson = JSON.parse(readFileSync(
       resolve(import.meta.dirname, '../../package.json'),
@@ -133,6 +133,21 @@ describe('isolated smoke workspace guard', () => {
     expect(smokeFiles.length).toBeGreaterThan(0);
     for (const smokeFile of smokeFiles) {
       const entrypoint = `node scripts/${smokeFile}`;
+      if (smokeFile === 'native-long-run-smoke.mjs') {
+        // This probe starts Claude directly; it never starts the Tauri app or
+        // uses its profile. Keep its config and model endpoint self-contained.
+        expect(smokeCommands).toContain(entrypoint);
+        const probe = readFileSync(resolve(scriptsDir, smokeFile), 'utf8');
+        expect(probe).toContain("if (existsSync(root)) throw Error('Refusing to reuse probe evidence')");
+        expect(probe).toContain('CLAUDE_CONFIG_DIR: config');
+        expect(probe).toContain("'--bare', '--setting-sources', ''");
+        expect(probe).toContain("'--strict-mcp-config'");
+        expect(probe).toContain('ANTHROPIC_BASE_URL: `http://127.0.0.1:');
+        expect(probe).toContain("ANTHROPIC_API_KEY: 'offline-fixture-only'");
+        expect(probe).toContain('delete env[key]');
+        expect(probe).not.toMatch(/(?:env\.HOME\s*=|HOME:\s*)/);
+        continue;
+      }
       expect(
         smokeCommands.some((command) => (
           command.includes('scripts/run-isolated.sh') && command.includes(entrypoint)
