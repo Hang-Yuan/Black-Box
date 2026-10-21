@@ -15,6 +15,7 @@ if (typeof globalThis.window === 'undefined') {
 
 // Mock tauri-bridge
 const mockStartSession = vi.fn();
+const mockRegisterDraft = vi.fn(async (..._args: any[]) => {});
 const mockKillSession = vi.fn();
 const mockGracefulStopSession = vi.fn();
 const mockTrackSession = vi.fn();
@@ -25,6 +26,7 @@ const mockOnSessionExit = vi.fn();
 
 vi.mock('../lib/tauri-bridge', () => ({
   bridge: {
+    registerConversationDraft: (...args: any[]) => mockRegisterDraft(...args),
     stopComputerUse: vi.fn(async () => undefined),
     startSession: (...args: any[]) => mockStartSession(...args),
     killSession: (...args: any[]) => mockKillSession(...args),
@@ -223,6 +225,25 @@ describe('spawnSession', () => {
   it('calls bridge.startSession (step 3)', async () => {
     await spawnSession(makeSpawnParams());
     expect(mockStartSession).toHaveBeenCalledOnce();
+  });
+
+  it('registers an empty conversation and pins its UUID for first launch', async () => {
+    const id = '10000000-0000-4000-8000-000000000001';
+    await spawnSession(makeSpawnParams({ tabId: id }));
+    expect(mockRegisterDraft).toHaveBeenCalledWith(id, '/home/user/project');
+    expect(mockStartSession).toHaveBeenCalledWith(expect.objectContaining({ new_session_id: id }));
+    expect(mockRegisterDraft.mock.invocationCallOrder[0]).toBeLessThan(mockStartSession.mock.invocationCallOrder[0]);
+  });
+
+  it('keeps resume and fork identity on their native paths', async () => {
+    const id = '10000000-0000-4000-8000-000000000001';
+    const params = makeSpawnParams({ tabId: id });
+    params.sessionParams.resume_session_id = id;
+    params.sessionParams.fork_session = true;
+    await spawnSession(params);
+    expect(mockRegisterDraft).not.toHaveBeenCalled();
+    expect(mockStartSession.mock.calls[0][0].new_session_id).toBeUndefined();
+    expect(mockStartSession.mock.calls[0][0].resume_session_id).toBe(id);
   });
 
   it('writes sessionMeta snapshot (step 4)', async () => {

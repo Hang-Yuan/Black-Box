@@ -12,7 +12,8 @@ import { moveConversationFileState } from '../stores/fileStore';
 /**
  * Adopt Claude Code's durable session UUID as the single Black Box thread key.
  *
- * A new conversation starts under draft_* while the CLI boots. The first
+ * New conversations retain a preassigned UUID. Legacy/fork drafts use draft_*
+ * until the CLI assigns their identity. The first
  * system:init/assistant event can arrive after the user switches tabs, so this
  * operation must be safe from both foreground and background stream routes and
  * from the spawn completion path. It is intentionally idempotent.

@@ -7,6 +7,7 @@ mod client_runtime;
 mod commands;
 mod compaction_hook;
 mod computer_use;
+mod conversation_drafts;
 mod conversation_handoff;
 mod conversation_messages;
 mod conversation_projection;
@@ -4089,6 +4090,16 @@ async fn start_claude_session(
     if fork_session && canonical_resume_session_id.is_none() {
         return Err("Fork session requires a source resume_session_id".to_string());
     }
+    let new_session_id = params.new_session_id.as_deref().map(|raw| {
+        uuid::Uuid::parse_str(raw).map(|v| v.to_string())
+            .map_err(|_| "Invalid new conversation UUID".to_string())
+    }).transpose()?;
+    if new_session_id.is_some() && (canonical_resume_session_id.is_some() || fork_session) {
+        return Err("New conversation UUID cannot be combined with resume/fork".into());
+    }
+    if new_session_id.as_deref().is_some_and(|id| find_session_jsonl(id).is_some()) {
+        return Err("Conversation already has a transcript; resume it instead".into());
+    }
     // Pin the Claude session UUID up front. Besides making new-session identity
     // deterministic, this exposes a stable target to the bundled scheduling
     // skill so a heartbeat can return to the current conversation.
@@ -4097,6 +4108,7 @@ async fn start_claude_session(
     } else {
         canonical_resume_session_id
             .clone()
+            .or(new_session_id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
     };
 
@@ -5836,6 +5848,9 @@ fn detach_session_in(home: &std::path::Path, session_id: &str) -> Result<(), Str
     // Persist the tombstone first. Even if the ownership ledger cannot be
     // rewritten afterwards, the session remains hidden from Black Box.
     session_metadata::tombstone_deleted_session_in(home, session_id)?;
+    conversation_drafts::discard_at(
+        &conversation_messages::open_at(&home.join(".blackbox/conversation-messages.sqlite"))?, session_id,
+    )?;
 
     let track_path = tracked_sessions_path_in(home);
     if !track_path.exists() {
@@ -6153,10 +6168,6 @@ mod session_activity_timestamp_tests {
 async fn list_sessions() -> Result<Vec<Value>, String> {
     let claude_dir = client_runtime::claude_config_dir()?.join("projects");
 
-    if !claude_dir.exists() {
-        return Ok(vec![]);
-    }
-
     // Only show sessions tracked by BLACKBOX
     let tracked = load_tracked_sessions();
 
@@ -6229,6 +6240,10 @@ async fn list_sessions() -> Result<Vec<Value>, String> {
             }
         }
     }
+
+    conversation_drafts::merge(&mut sessions)?;
+    let deleted = session_metadata::deleted_session_ids()?;
+    sessions.retain(|s| !deleted.contains(s["id"].as_str().unwrap_or_default()));
 
     // Sort by modified time, newest first
     sessions.sort_by(|a, b| {
@@ -13739,6 +13754,9 @@ pub fn run() {
             conversation_messages::claim_conversation_message,
             conversation_messages::settle_conversation_message,
             host_tools::send_conversation_message,
+            host_tools::create_conversation,
+            conversation_drafts::register_conversation_draft,
+            conversation_drafts::discard_conversation_draft,
             host_tools::is_conversation_process_active,
             computer_use::get_computer_access,
             computer_use::check_computer_connection,

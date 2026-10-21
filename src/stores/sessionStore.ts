@@ -1,3 +1,4 @@
+import { persistConversationDraft, discardConversationDraft } from '../lib/conversation-drafts';
 import { useConversationReadStore } from './conversationReadStore';
 import { create } from 'zustand';
 import { bridge, SessionListItem, ContentSearchResult } from '../lib/tauri-bridge';
@@ -108,7 +109,7 @@ interface SessionState {
   /** Look up which tabId owns a given stdinId */
   getTabForStdin: (stdinId: string) => string | undefined;
   /** Remove a draft session from the local list (no disk deletion needed) */
-  removeDraft: (draftId: string) => void;
+  removeDraft: (draftId: string) => Promise<void>;
   /** Promote a draft session to a real session ID (when CLI returns the actual UUID).
    *  Updates session id, selectedSessionId, stdinToTab mapping, and runningSessions. */
   promoteDraft: (oldDraftId: string, newRealId: string) => void;
@@ -154,7 +155,7 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
         const mem = existing.find((s) => s.id === d.id);
         return {
           ...d,
-          cliResumeId: mem?.cliResumeId || d.cliResumeId || d.id,
+          cliResumeId: mem?.cliResumeId || d.cliResumeId || (d.path ? d.id : null),
         };
       });
       set({ sessions: [...drafts, ...merged], isLoading: false });
@@ -173,25 +174,28 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
     }));
   },
 
-  addDraftSession: (id, projectPath) => set((state) => {
-    const projectDir = projectPath.replace(/\//g, '-');
-    const draft: SessionListItem = {
-      id,
-      path: '',
-      project: projectPath,
-      projectDir,
-      modifiedAt: Date.now(),
-      preview: '',
-      cliResumeId: null,
-    };
-    return {
-      sessions: [draft, ...state.sessions],
-      selectedSessionId: id,
-      previousSessionId: state.selectedSessionId !== id
-        ? state.selectedSessionId
-        : state.previousSessionId,
-    };
-  }),
+  addDraftSession: (id, projectPath) => {
+    void persistConversationDraft(id, projectPath).catch((error) => console.warn('Draft registration failed', error));
+    set((state) => {
+      const projectDir = projectPath.replace(/\//g, '-');
+      const draft: SessionListItem = {
+        id,
+        path: '',
+        project: projectPath,
+        projectDir,
+        modifiedAt: Date.now(),
+        preview: '',
+        cliResumeId: null,
+      };
+      return {
+        sessions: [draft, ...state.sessions],
+        selectedSessionId: id,
+        previousSessionId: state.selectedSessionId !== id
+          ? state.selectedSessionId
+          : state.previousSessionId,
+      };
+    });
+  },
 
   addContinuationDraft: (id, projectPath, sourceId, fallbackTitle) => {
     const source = get().sessions.find((session) => session.id === sourceId);
@@ -205,13 +209,16 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
     get().addDraftSession(id, projectPath);
   },
 
-  updateDraftProject: (id, projectPath) => set((state) => ({
-    sessions: state.sessions.map((s) =>
-      s.id === id
-        ? { ...s, project: projectPath, projectDir: projectPath.replace(/\//g, '-'), modifiedAt: Date.now() }
-        : s,
-    ),
-  })),
+  updateDraftProject: (id, projectPath) => {
+    void persistConversationDraft(id, projectPath).catch((error) => console.warn('Draft update failed', error));
+    set((state) => ({
+      sessions: state.sessions.map((s) =>
+        s.id === id
+          ? { ...s, project: projectPath, projectDir: projectPath.replace(/\//g, '-'), modifiedAt: Date.now() }
+          : s,
+      ),
+    }));
+  },
 
   updateSessionProject: (id, projectPath) => set((state) => ({
     sessions: state.sessions.map((session) =>
@@ -271,9 +278,11 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
     ),
   })),
 
-  removeDraft: (draftId) => set((state) => ({
-    sessions: state.sessions.filter((s) => s.id !== draftId),
-  })),
+  removeDraft: async (draftId) => {
+    // Finish registration/discard before a sidebar refresh can rediscover it.
+    await discardConversationDraft(draftId);
+    set((state) => ({ sessions: state.sessions.filter((s) => s.id !== draftId) }));
+  },
 
   promoteDraft: (oldDraftId, newRealId) => {
     saveLastSessionId(newRealId);

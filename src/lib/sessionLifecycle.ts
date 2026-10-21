@@ -8,6 +8,7 @@
  * All Tauri IPC goes through `./tauri-bridge.ts` per project conventions.
  */
 
+import { isConversationUuid, persistConversationDraft } from './conversation-drafts';
 import {
   bridge,
   onClaudeStream,
@@ -581,7 +582,13 @@ export async function spawnSession(params: SpawnParams): Promise<SpawnResult> {
     (window as any).__claudeUnlisteners[stdinId] = combinedUnlisten;
 
     // STEP 4: Start CLI process
-    const session = await bridge.startSession(sessionParams);
+    const startParams = { ...sessionParams };
+    if (!startParams.resume_session_id && !startParams.fork_session
+      && isConversationUuid(tabId)) {
+      await persistConversationDraft(tabId, startParams.cwd);
+      startParams.new_session_id = tabId;
+    }
+    const session = await bridge.startSession(startParams);
 
     // STEP 4b: Set sessionStatus to running. This is critical for switch/plan-approve
     // paths where teardownSession set 'stopped' before we got here. Without this, the

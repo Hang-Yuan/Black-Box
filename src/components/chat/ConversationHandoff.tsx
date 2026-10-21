@@ -79,7 +79,7 @@ export function ConversationHandoff({ sourceId, model }: { sourceId: string; mod
     if (!generated || !sourceReady || !source || phase !== 'ready') return;
     setPhase('opening'); setError('');
     try {
-      const id = `draft_${crypto.randomUUID()}`;
+      const id = crypto.randomUUID();
       await inheritContinuationRuntimePreference(sourceId, id);
       await bridge.validateConversationHandoff(source.cliResumeId!, generated.sourceDigest);
       if (!alive.current || useSessionStore.getState().selectedSessionId !== sourceId) return;

@@ -67,6 +67,7 @@ describe('conversation runtime preferences', () => {
 
   beforeEach(() => {
     selectThread(null);
+    useSessionStore.setState({ sessions: [] });
     useChatStore.setState({ tabs: new Map(), sessionCache: new Map() });
     mocks.persistedPreferences = {};
     mocks.loadConversationRuntimePreferences.mockReset();
@@ -134,6 +135,30 @@ describe('conversation runtime preferences', () => {
     selectThread('draft_unrelated');
     expect(useSettingsStore.getState().selectedModel).toBe('opus');
     await expect(inheritContinuationRuntimePreference('source', 'draft_stale')).rejects.toThrow('HANDOFF_SOURCE_CHANGED');
+  });
+
+  it('seeds and persists a stable empty UUID before its first native input', async () => {
+    const id = '10000000-0000-4000-8000-000000000001';
+    useProviderStore.setState({ defaultApi: 'relay', defaultMainModel: 'opus', defaultAuxiliaryModel: 'haiku' });
+    useSessionStore.setState({ sessions: [{ id, path: '', project: '/isolated', projectDir: '-isolated',
+      preview: '', modifiedAt: 1, cliResumeId: null }] });
+    selectThread(id);
+    expect(useSettingsStore.getState().selectedModel).toBe('opus');
+    await restoreConversationRuntimePreference(id);
+    expect(mocks.persistedPreferences).toMatchObject({ [id]: { selectedModel: 'opus', auxiliaryModel: 'haiku', providerId: 'relay' } });
+  });
+
+  it('opening a newly created peer before delivery retains its creator route', async () => {
+    const id = '10000000-0000-4000-8000-000000000002';
+    mocks.persistedPreferences = { source: { providerId: 'relay', selectedModel: 'haiku', auxiliaryModel: 'haiku', customModelId: null, sessionMode: 'plan' } };
+    useProviderStore.setState({ defaultApi: 'relay', defaultMainModel: 'opus', defaultAuxiliaryModel: 'sonnet' });
+    useSessionStore.setState({ sessions: [{ id, path: '', project: '/isolated', projectDir: '-isolated',
+      preview: '', modifiedAt: 1, cliResumeId: null, createdFromId: 'source' }] });
+    selectThread(id);
+    await restoreConversationRuntimePreference(id);
+    expect(useSettingsStore.getState().selectedModel).toBe('haiku');
+    expect(useSettingsStore.getState().sessionMode).toBe('plan');
+    expect(mocks.persistedPreferences).toMatchObject({ [id]: { selectedModel: 'haiku', sessionMode: 'plan' } });
   });
 
   it('restores each conversation after switching away and back', async () => {

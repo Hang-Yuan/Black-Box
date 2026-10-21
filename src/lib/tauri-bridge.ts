@@ -30,6 +30,8 @@ export interface ConversationMessage {
   status: 'queued' | 'dispatching' | 'delivered' | 'failed' | 'uncertain' | 'cancelled';
   createdAt: number;
   detail?: string | null;
+  deliveryMode?: 'steer' | 'queue';
+  deliveryAction?: 'steered' | 'started' | 'resumed' | 'sent' | null;
 }
 
 export interface ComputerAccess { browser: boolean; desktop: boolean }
@@ -48,6 +50,7 @@ export interface StartSessionParams {
   allowed_tools?: string[];
   /** Resume an existing Claude CLI conversation by its UUID (for session continuity) */
   resume_session_id?: string;
+  new_session_id?: string;
   /** Resume the source into a new independent Claude conversation UUID. */
   fork_session?: boolean;
   /** Thinking effort level: 'off' | 'low' | 'medium' | 'high' | 'max' */
@@ -96,6 +99,7 @@ export interface SessionListItem {
   preview: string;
   /** CLI's own session UUID, used for --resume. Null for new sessions before CLI responds. */
   cliResumeId: string | null;
+  createdFromId?: string | null;
   /** Latest public lead answer, independent of tool/file activity. */
   latestReply?: { id: string; at: number } | null;
 }
@@ -789,11 +793,16 @@ export interface AutomationWorktreeFileDiff {
 
 export const bridge = {
   listConversationMessages: () => invoke<ConversationMessage[]>('list_conversation_messages'),
-  sendConversationMessage: (sourceId: string, targetId: string, message: string, clientKey: string) =>
-    invoke<ConversationMessage>('send_conversation_message', { sourceId, targetId, message, clientKey }),
+  sendConversationMessage: (sourceId: string, targetId: string, message: string, clientKey: string, deliveryMode: 'steer' | 'queue' = 'steer') =>
+    invoke<ConversationMessage>('send_conversation_message', { sourceId, targetId, message, clientKey, deliveryMode }),
+  createConversation: (sourceId: string, title: string, message: string, clientKey: string) =>
+    invoke<ConversationMessage>('create_conversation', { sourceId, title, message, clientKey }),
+  registerConversationDraft: (id: string, project: string) =>
+    invoke<void>('register_conversation_draft', { id, project }),
+  discardConversationDraft: (id: string) => invoke<void>('discard_conversation_draft', { id }),
   claimConversationMessage: (id: string) => invoke<boolean>('claim_conversation_message', { id }),
-  settleConversationMessage: (id: string, status: 'queued' | 'delivered' | 'failed' | 'uncertain', detail?: string) =>
-    invoke<void>('settle_conversation_message', { id, status, detail: detail ?? null }),
+  settleConversationMessage: (id: string, status: 'queued' | 'delivered' | 'failed' | 'uncertain', detail?: string, deliveryAction?: ConversationMessage['deliveryAction']) =>
+    invoke<void>('settle_conversation_message', { id, status, detail: detail ?? null, deliveryAction: deliveryAction ?? null }),
   getComputerAccess: (sessionId: string) => invoke<ComputerAccess>('get_computer_access', { sessionId }),
   checkComputerConnection: (sessionId: string, provider: 'browser' | 'desktop') =>
     invoke<number>('check_computer_connection', { sessionId, provider }),

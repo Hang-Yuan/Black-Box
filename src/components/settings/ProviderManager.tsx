@@ -82,7 +82,8 @@ export function ProviderManager({ alwaysExpanded = false }: { alwaysExpanded?: b
   }, [defaultApi, defaultMainModel, defaultAuxiliaryModel, defaultsRunnable, setActive]);
 
   useEffect(() => {
-    if (!defaultsRunnable || !selectedSessionId?.startsWith('draft_')) return;
+    const session = useSessionStore.getState().sessions.find((s) => s.id === selectedSessionId);
+    if (!defaultsRunnable || !selectedSessionId || session?.path !== '' || session.createdFromId) return;
     const tab = useChatStore.getState().getTab(selectedSessionId);
     if (tab?.messages.length) return;
     applyDefaultsToCurrentConversation();

@@ -1,17 +1,26 @@
 import { create } from 'zustand';
 import { bridge, type ConversationMessage } from '../lib/tauri-bridge';
+import { useSessionStore } from './sessionStore';
 import { deliverConversationMessage } from '../lib/conversation-message-delivery';
 
 export const useConversationToolsStore = create<{
   messages: ConversationMessage[];
   error: string | null;
   refresh: () => Promise<void>;
-}>()((set) => ({
+}>()((set, get) => ({
   messages: [],
   error: null,
   refresh: async () => {
     try {
-      set({ messages: await bridge.listConversationMessages(), error: null });
+      const messages = await bridge.listConversationMessages();
+      const seen = new Set(get().messages.map((message) => message.id));
+      // Discover conversations created by a peer, without rescanning every
+      // transcript on every tick for an old receipt whose target was removed.
+      if (messages.some((message) => !seen.has(message.id)
+        && !useSessionStore.getState().sessions.some((s) => s.id === message.targetId))) {
+        await useSessionStore.getState().fetchSessions();
+      }
+      set({ messages, error: null });
     } catch (error) { set({ error: String(error) }); }
   },
 }));

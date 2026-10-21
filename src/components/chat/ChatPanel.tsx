@@ -2,6 +2,7 @@ import { useConversationReadReceipt } from '../../hooks/useConversationReadRecei
 import { isUnreadReplyCandidate } from '../../lib/conversation-unread';
 import { ConversationHandoff } from './ConversationHandoff';
 import { ConversationTools } from './ConversationTools';
+import { ConversationLinks } from './ConversationLinks';
 import { classifySessionSilence, projectContextPressure, resolveDisplayedContextWindow } from '../../lib/context-recovery';
 import { isCompactionActive, type CompactionState } from '../../lib/compaction-state';
 import { isOpenInteraction } from '../../lib/interaction-state';
@@ -1425,6 +1426,7 @@ export function ChatPanel() {
                 />
               </div>
             ))}
+            <ConversationLinks key={selectedSessionId} sourceId={selectedSessionId} />
             {/* Inline activity status indicator — like Claude Desktop App */}
             {(sessionStatus === 'running' || sessionStatus === 'reconnecting' || sessionStatus === 'stopping' || activityStatus.phase === 'awaiting') && (
               <ActivityIndicator
@@ -1529,7 +1531,7 @@ async function startDraftSession(folderPath: string) {
     useSessionStore.getState().updateDraftProject(draftId, folderPath);
   } else {
     // No draft selected — create a new one
-    draftId = `draft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    draftId = crypto.randomUUID();
     useSessionStore.getState().addDraftSession(draftId, folderPath);
     switchConversationFileState(currentTabId, draftId);
   }

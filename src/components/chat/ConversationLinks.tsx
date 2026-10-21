@@ -1,0 +1,77 @@
+import { useState } from 'react';
+import { useSessionStore } from '../../stores/sessionStore';
+import { useChatStore, isSessionBusy, type TabSession } from '../../stores/chatStore';
+import { useSettingsStore } from '../../stores/settingsStore';
+import { useConversationToolsStore } from '../../stores/conversationToolsStore';
+import { isUnreadReplyCandidate } from '../../lib/conversation-unread';
+import { conversationMessageStatus } from '../../lib/conversation-message-status';
+import type { ConversationMessage, SessionListItem } from '../../lib/tauri-bridge';
+
+export function conversationLinkState(message: ConversationMessage, session: SessionListItem | undefined,
+  tab: TabSession | undefined, zh: boolean): { label: string; preview: string } {
+  const label = (cn: string, en: string) => ({ label: zh ? cn : en, preview: '' });
+  if (!session) return label('会话不可用', 'Conversation unavailable');
+  if (message.status === 'failed') return label('未投递', 'Not delivered');
+  if (message.status === 'uncertain') return label('投递结果待核实', 'Check delivery outcome');
+  if (message.status === 'cancelled') return label('已取消', 'Cancelled');
+  if (message.status === 'queued') return message.deliveryMode === 'queue'
+    ? label('排队中', 'Queued')
+    : isSessionBusy(tab?.sessionStatus) ? label('等待接收引导', 'Waiting to steer') : label('等待启动', 'Waiting to start');
+  if (message.status === 'dispatching') return label('投递中', 'Delivering');
+  if (tab?.waitingFor) return label('待你处理', 'Needs your attention');
+  if (isSessionBusy(tab?.sessionStatus)) return label('处理中', 'Working');
+  if (tab?.sessionStatus === 'error') return label('运行遇到错误', 'Run encountered an error');
+  if (tab?.sessionStatus === 'stopped') return label('已停止', 'Stopped');
+  const reply = tab && [...tab.messages].reverse().find((m) => isUnreadReplyCandidate(m) && m.timestamp >= message.createdAt);
+  if (reply) return { ...label('已回复', 'Replied'), preview: reply.content.replace(/\s+/g, ' ').trim().slice(0, 180) };
+  if ((session.latestReply?.at ?? 0) >= message.createdAt) return label('有回复，点击查看', 'Reply available · open to read');
+  return { label: conversationMessageStatus(message, zh) + (zh ? '，等待回复' : ' · waiting for reply'), preview: '' };
+}
+
+export function ConversationLinks({ sourceId }: { sourceId: string | null }) {
+  const zh = useSettingsStore((s) => s.locale === 'zh');
+  const messages = useConversationToolsStore((s) => s.messages);
+  const sessions = useSessionStore((s) => s.sessions);
+  const names = useSessionStore((s) => s.customPreviews);
+  const tabs = useChatStore((s) => s.tabs);
+  const [expanded, setExpanded] = useState(false);
+  // Keep the latest receipt for each destination. One conversation stays one
+  // compact row, regardless of how many updates were sent there.
+  const latest = new Map<string, ConversationMessage>();
+  for (const message of [...messages].sort((a, b) => b.createdAt - a.createdAt)) {
+    if (message.sourceId === sourceId && !latest.has(message.targetId)) latest.set(message.targetId, message);
+  }
+  const links = [...latest.values()];
+  if (!links.length) return null;
+  return <section data-testid="conversation-links" aria-label={zh ? '关联会话' : 'Related conversations'}
+    className="my-3 overflow-hidden rounded-xl border border-border-subtle bg-bg-secondary/50 divide-y divide-border-subtle">
+    {(expanded ? links : links.slice(0, 4)).map((message) => {
+      const session = sessions.find((s) => s.id === message.targetId);
+      const state = conversationLinkState(message, session, tabs.get(message.targetId), zh);
+      const title = names[message.targetId] || session?.preview || (zh ? '新会话' : 'New conversation');
+      return <button key={message.targetId} data-conversation-target={message.targetId}
+        type="button" disabled={!session} aria-label={(zh ? '打开会话：' : 'Open conversation: ') + title}
+        onClick={() => {
+          useSettingsStore.getState().setMainView('chat');
+          window.dispatchEvent(new CustomEvent('blackbox:open-session', {
+            detail: { sessionId: message.targetId },
+          }));
+        }} className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-bg-tertiary disabled:opacity-50">
+        <svg aria-hidden width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.4" className="shrink-0 text-text-secondary">
+          <path d="M17 9.5a7 7 0 0 1-7 7c-1.2 0-2.3-.3-3.3-.8L3 17l1.2-3.5A7 7 0 1 1 17 9.5Z"/>
+        </svg>
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-sm font-medium text-text-primary">{title}</span>
+          <span className="block truncate text-xs text-text-secondary" title={state.preview || state.label}>
+            {state.preview || state.label}
+          </span>
+        </span>
+        <span aria-hidden className="shrink-0 text-text-tertiary">↗</span>
+      </button>;
+    })}
+    {links.length > 4 && <button type="button" className="w-full px-4 py-2 text-xs text-text-secondary hover:bg-bg-tertiary"
+      aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+      {expanded ? (zh ? '收起' : 'Show less') : (zh ? `查看全部 ${links.length} 个会话` : `Show all ${links.length} conversations`)}
+    </button>}
+  </section>;
+}

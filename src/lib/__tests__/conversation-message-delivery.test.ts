@@ -32,7 +32,7 @@ vi.mock('../../stores/providerStore', () => ({
 }));
 import { useChatStore } from '../../stores/chatStore';
 import { useSessionStore } from '../../stores/sessionStore';
-import { deliverConversationMessage, peerMessageText } from '../conversation-message-delivery';
+import { deliverConversationMessage, peerMessageText, targetCanReceive } from '../conversation-message-delivery';
 import { __conversationRuntimePreferencesTesting } from '../conversation-runtime-preferences';
 import { useSettingsStore } from '../../stores/settingsStore';
 
@@ -60,13 +60,87 @@ describe('peer conversation delivery', () => {
     useSettingsStore.setState({ sessionMode: 'bypass' });
   });
 
-  it('waits for a busy destination without claiming or interrupting it', async () => {
+  it('waits for a running destination that is not ready to accept steering', async () => {
     useChatStore.getState().ensureTab('target');
     useChatStore.getState().setSessionStatus('target', 'running');
     await deliverConversationMessage(message);
     expect(api.claimConversationMessage).not.toHaveBeenCalled();
     expect(spawn).not.toHaveBeenCalled();
     expect(api.sendStdin).not.toHaveBeenCalled();
+  });
+
+  it('defaults to steering a running target without resetting its turn or draining queued human messages', async () => {
+    const store = useChatStore.getState();
+    store.ensureTab('target');
+    store.setSessionStatus('target', 'running');
+    store.setSessionMeta('target', { stdinId: 'target-pipe', stdinReady: true, turnStartTime: 42,
+      activeTurnInput: 'Original task', contextInputTokens: 1234 });
+    store.addMessage('target', { id: 'earlier', role: 'assistant', type: 'text', content: 'Earlier answer', timestamp: 1 });
+    store.addPendingMessage('target', 'Human follow-up');
+    await deliverConversationMessage(message);
+    expect(api.sendStdin).toHaveBeenCalledExactlyOnceWith('target-pipe', peerMessageText(message));
+    expect(spawn).not.toHaveBeenCalled();
+    expect(store.getTab('target')).toMatchObject({ sessionStatus: 'running',
+      sessionMeta: { turnStartTime: 42, activeTurnInput: 'Original task', contextInputTokens: 1234 } });
+    expect(store.getTab('target')?.messages[0]?.id).toBe('earlier');
+    expect(store.getTab('target')?.messages.slice(-1)[0]).toMatchObject({ isSteer: true, steerState: 'sent' });
+    expect(store.getTab('target')?.pendingUserMessages).toHaveLength(1);
+    expect(useSessionStore.getState().selectedSessionId).toBe('visible');
+    expect(api.settleConversationMessage).toHaveBeenCalledWith('receipt', 'delivered', undefined, 'steered');
+  });
+
+  it('keeps explicit queue mode waiting until the current turn ends', async () => {
+    const store = useChatStore.getState();
+    store.ensureTab('target'); store.setSessionStatus('target', 'running');
+    store.setSessionMeta('target', { stdinId: 'target-pipe', stdinReady: true });
+    await deliverConversationMessage({ ...message, deliveryMode: 'queue' });
+    expect(api.claimConversationMessage).not.toHaveBeenCalled();
+    store.setSessionStatus('target', 'completed');
+    await deliverConversationMessage({ ...message, deliveryMode: 'queue' });
+    expect(api.sendStdin).toHaveBeenCalledTimes(1);
+    expect(api.settleConversationMessage).toHaveBeenCalledWith('receipt', 'delivered', undefined, 'sent');
+    expect(store.getTab('target')?.messages.slice(-1)[0]?.isSteer).toBeUndefined();
+  });
+
+  it('holds steering through compaction, hydration and command responses', () => {
+    const store = useChatStore.getState(); store.ensureTab('target');
+    store.setSessionStatus('target', 'running');
+    store.setSessionMeta('target', { stdinId: 'target-pipe', stdinReady: true });
+    expect(targetCanReceive(store.getTab('target'))).toBe(true);
+    for (const patch of [
+      { compaction: { phase: 'compacting' as const, startedAt: 1, lastSignalAt: 1 } },
+      { hydratingFromDisk: true }, { pendingCommandMsgId: 'compact' },
+    ]) {
+      store.setSessionMeta('target', patch);
+      expect(targetCanReceive(store.getTab('target'))).toBe(false);
+      store.setSessionMeta('target', { compaction: undefined, hydratingFromDisk: false, pendingCommandMsgId: undefined });
+    }
+    for (const status of ['stopping', 'reconnecting'] as const) {
+      store.setSessionStatus('target', status);
+      expect(targetCanReceive(store.getTab('target'))).toBe(false);
+    }
+  });
+
+  it('starts an empty conversation with its registered UUID and inherits the creator preference', async () => {
+    useSessionStore.setState({ sessions: [{ id: 'new-target', cliResumeId: null, path: '',
+      project: '/isolated/new', projectDir: 'new', modifiedAt: 1, preview: 'New target', createdFromId: 'target' }] });
+    await deliverConversationMessage({ ...message, targetId: 'new-target' });
+    expect(api.loadSession).not.toHaveBeenCalled();
+    expect(capture).toHaveBeenCalledWith(expect.objectContaining({ providerId: 'target-api', selectedModel: 'opus' }));
+    const params = spawn.mock.calls[0][0].sessionParams;
+    expect(params).toMatchObject({ new_session_id: 'new-target', cwd: '/isolated/new' });
+    expect(params.resume_session_id).toBeUndefined();
+    expect(useSessionStore.getState().selectedSessionId).toBe('visible');
+    expect(api.settleConversationMessage).toHaveBeenCalledWith('receipt', 'delivered', undefined, 'started');
+  });
+
+  it('refreshes a stale empty draft before launch when the native transcript already exists', async () => {
+    const native = useSessionStore.getState().sessions[0];
+    useSessionStore.setState({ sessions: [{ ...native, path: '', cliResumeId: null }] });
+    api.listSessions.mockResolvedValueOnce([native] as any);
+    await deliverConversationMessage(message);
+    expect(spawn.mock.calls[0][0].sessionParams.resume_session_id).toBe('target');
+    expect(spawn.mock.calls[0][0].sessionParams.new_session_id).toBeUndefined();
   });
 
   it.each(['question', 'permission', 'plan_review'] as const)(
@@ -115,7 +189,7 @@ describe('peer conversation delivery', () => {
     expect(useSessionStore.getState().selectedSessionId).toBe('visible');
     expect(useChatStore.getState().getTab('target')?.messages.slice(-1)[0]?.content)
       .toBe(peerMessageText(message));
-    expect(api.settleConversationMessage).toHaveBeenCalledWith('receipt', 'delivered');
+    expect(api.settleConversationMessage).toHaveBeenCalledWith('receipt', 'delivered', undefined, 'resumed');
   });
 
   it.each([

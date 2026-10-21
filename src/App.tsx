@@ -542,7 +542,7 @@ function App() {
           if (currentTabId.startsWith('draft_')) {
             const tabState = useChatStore.getState().tabs.get(currentTabId);
             if (!tabState || tabState.messages.length === 0) {
-              useSessionStore.getState().removeDraft(currentTabId);
+              void useSessionStore.getState().removeDraft(currentTabId);
               useChatStore.getState().removeTab(currentTabId);
             }
           }
@@ -553,8 +553,8 @@ function App() {
           useSettingsStore.getState().setWorkingDirectory('');
           return { action: 'newSession' };
         }
-        const newId = `draft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        useSessionStore.getState().setSelectedSession(newId);
+        const newId = crypto.randomUUID();
+        useSessionStore.getState().addDraftSession(newId, cwd);
         restoreConversationFileState(newId);
         useSettingsStore.getState().setWorkingDirectory(cwd);
         useChatStore.getState().restoreFromCache(newId);
@@ -669,7 +669,7 @@ function App() {
         if (session?.path) {
           await bridge.deleteSession(sessionId, session.path);
         } else {
-          useSessionStore.getState().removeDraft(sessionId);
+          await useSessionStore.getState().removeDraft(sessionId);
         }
         useChatStore.getState().removeFromCache(sessionId);
         await forgetConversationRuntimePreference(sessionId);

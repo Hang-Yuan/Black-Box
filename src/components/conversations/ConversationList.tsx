@@ -526,6 +526,7 @@ export function ConversationList() {
 
     // Draft sessions
     if (!sessionPath) {
+      if (projectOrDir) useSettingsStore.getState().setWorkingDirectory(resolveProjectPath(projectOrDir));
       useChatStore.getState().ensureTab(sessionId);
       useChatStore.getState().resetTab(sessionId);
       useAgentStore.getState().clearAgents();
@@ -665,7 +666,7 @@ export function ConversationList() {
       if (sessionPath) {
         await bridge.deleteSession(sessionId, sessionPath);
       } else {
-        useSessionStore.getState().removeDraft(sessionId);
+        await useSessionStore.getState().removeDraft(sessionId);
       }
       await forgetConversationRuntimePreference(sessionId);
       if (selectedId === sessionId) {
@@ -777,7 +778,7 @@ export function ConversationList() {
       useChatStore.getState().saveToCache(currentTabId);
       useAgentStore.getState().saveToCache(currentTabId);
     }
-    const newDraftId = `draft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const newDraftId = crypto.randomUUID();
     useChatStore.getState().ensureTab(newDraftId);
     useChatStore.getState().resetTab(newDraftId);
     // Agent Teams are session-scoped. A new draft starts with a clean live
@@ -862,7 +863,7 @@ export function ConversationList() {
     } catch (error) {
       if (draftId) {
         useForkStore.getState().removeFork(draftId);
-        useSessionStore.getState().removeDraft(draftId);
+        await useSessionStore.getState().removeDraft(draftId);
         useChatStore.getState().removeTab(draftId);
         useAgentStore.getState().clearCacheForTab(draftId);
       }

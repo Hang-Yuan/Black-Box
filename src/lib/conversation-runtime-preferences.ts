@@ -278,7 +278,10 @@ function seedConversationRuntimePreference(
   mutationQueue = mutationQueue
     .then(async () => {
       await ensureLoaded();
-      if (!preferences[sessionId]) preferences[sessionId] = normalized;
+      if (!preferences[sessionId]) {
+        preferences[sessionId] = normalized;
+        if (isDurableSessionId(sessionId)) await persistPreferences();
+      }
     })
     .catch((error) => {
       console.error('[conversation-runtime] draft seed failed:', error);
@@ -309,7 +312,8 @@ export async function restoreConversationRuntimePreference(
 
   let preference = preferences[sessionId];
   if (!preference) {
-    preference = captureNewConversationPreference();
+    const creator = useSessionStore.getState().sessions.find((s) => s.id === sessionId)?.createdFromId;
+    preference = { ...((creator ? preferences[creator] : undefined) ?? captureNewConversationPreference()) };
     preferences[sessionId] = preference;
     if (isDurableSessionId(sessionId)) {
       try {
@@ -413,10 +417,10 @@ export function initializeConversationRuntimePreferences(): void {
   });
 
   useSessionStore.subscribe((state, previous) => {
-    if (
-      state.selectedSessionId === previous.selectedSessionId
-      || !state.selectedSessionId?.startsWith('draft_')
-    ) return;
+    const selected = state.sessions.find((s) => s.id === state.selectedSessionId);
+    if (!state.selectedSessionId || state.selectedSessionId === previous.selectedSessionId
+      || !(state.selectedSessionId.startsWith('draft_') || (selected?.path === '' && !selected.cliResumeId))
+      || selected?.createdFromId) return;
     const inherited = preferences[state.selectedSessionId];
     const preference = inherited ?? captureNewConversationPreference();
     const defaults = useProviderStore.getState();

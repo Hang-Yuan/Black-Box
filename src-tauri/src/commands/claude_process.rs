@@ -620,6 +620,8 @@ pub struct StartSessionParams {
     /// When set, resume an existing Claude CLI session instead of starting a new one.
     /// The value should be the Claude CLI session ID (UUID).
     pub resume_session_id: Option<String>,
+    /// Registered empty conversation UUID, used with --session-id on first launch.
+    pub new_session_id: Option<String>,
     /// Resume the source as an independent child conversation. Claude Code
     /// requires this to be paired with both --resume and a fresh --session-id.
     pub fork_session: Option<bool>,

@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { bridge, type ComputerAccess } from '../../lib/tauri-bridge';
 import { useSessionStore } from '../../stores/sessionStore';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { useConversationToolsStore } from '../../stores/conversationToolsStore';
 import { announceHeaderPopover, subscribeHeaderPopover } from '../../lib/header-popover';
+import { conversationMessageStatus } from '../../lib/conversation-message-status';
 
 const OFF: ComputerAccess = { browser: false, desktop: false };
 
@@ -18,7 +19,11 @@ export function ConversationTools() {
   const refresh = useConversationToolsStore((s) => s.refresh);
   const [panel, setPanel] = useState<'messages' | 'computer' | null>(null);
   const [target, setTarget] = useState('');
+  const requestKey = useRef<{ fingerprint: string; key: string } | null>(null);
   const [text, setText] = useState('');
+  const [title, setTitle] = useState('');
+  const [deliveryMode, setDeliveryMode] = useState<'steer' | 'queue'>('steer');
+  const [archived, setArchived] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [access, setAccess] = useState(OFF);
@@ -34,7 +39,14 @@ export function ConversationTools() {
     finally { setBusy(false); }
   };
   useEffect(() => subscribeHeaderPopover('conversation-tools', () => setPanel(null)), []);
-  useEffect(() => { setPanel(null); setTarget(''); setText(''); }, [id]);
+  useEffect(() => { setPanel(null); setTarget(''); setText(''); setTitle(''); setDeliveryMode('steer'); }, [id]);
+  useEffect(() => {
+    if (panel !== 'messages') return;
+    let stale = false;
+    void bridge.loadArchivedSessions().then((value) => { if (!stale) setArchived(value); })
+      .catch((e) => { if (!stale) setError(String(e)); });
+    return () => { stale = true; };
+  }, [panel]);
   useEffect(() => {
     setAccess(OFF); setError(null); setConnection('');
     let stale = false;
@@ -55,13 +67,6 @@ export function ConversationTools() {
     const captured = id;
     const value = await bridge.setComputerAccess(captured, next.browser, next.desktop);
     if (useSessionStore.getState().selectedSessionId === captured) setAccess(value);
-  };
-  const statuses: Record<string, string> = zh ? {
-    queued: '排队中', dispatching: '投递中',
-    delivered: '已投递', failed: '未投递', uncertain: '结果待核实', cancelled: '已拒绝',
-  } : {
-    queued: 'Queued', dispatching: 'Delivering',
-    delivered: 'Delivered', failed: 'Not delivered', uncertain: 'Check outcome', cancelled: 'Rejected',
   };
   const button = 'rounded-md px-2 py-1 text-xs hover:bg-bg-tertiary disabled:opacity-40';
   return (
@@ -90,32 +95,58 @@ export function ConversationTools() {
           {(error || storeError) && <p role="alert" className="text-red-500 break-words">{error || storeError}</p>}
           {panel === 'messages' ? <>
             <p className="text-text-tertiary leading-5">{zh
-              ? '内部会话消息直接排队，目标空闲时自动接收，无需再次确认。已投递表示输入已交给对方；任务是否完成需查看回复。'
-              : 'Internal messages queue directly and arrive when the target is idle, without another confirmation. Delivered means its input was accepted, not that the work finished.'}</p>
+              ? '默认引导正在运行的会话，空闲或空白会话会自动启动，无需再次确认。也可以直接新建会话并布置任务。已投递表示输入已交给对方，任务进展看回复。'
+              : 'By default, steer a running conversation or start an idle or empty one. You can also create a conversation with its first task. No extra confirmation. Delivered means input was accepted; check the reply for progress.'}</p>
             {!durable && <p>{zh ? '先开始当前对话，再向其他会话发送。' : 'Start this conversation before sending.'}</p>}
             <select aria-label={zh ? '目标会话' : 'Target conversation'} value={target}
               onChange={(e) => setTarget(e.target.value)} className="w-full rounded border border-border-subtle bg-bg-secondary p-2">
               <option value="">{zh ? '选择目标会话' : 'Choose a conversation'}</option>
-              {sessions.filter((s) => s.id !== id && s.path).map((s) =>
-                <option key={s.id} value={s.id}>{label(s.id)}</option>)}
+              <option value="__new__">{zh ? '＋ 新建并启动会话' : '+ Create and start a conversation'}</option>
+              {sessions.filter((s) => s.id !== id && s.project && /^[0-9a-f-]{36}$/i.test(s.id) && !archived.includes(s.id)).map((s) =>
+                <option key={s.id} value={s.id}>{label(s.id) || (zh ? '新会话' : 'New conversation')}</option>)}
             </select>
+            {target === '__new__' ? <input aria-label={zh ? '会话标题' : 'Conversation title'}
+              placeholder={zh ? '新会话标题' : 'New conversation title'} value={title} maxLength={200}
+              onChange={(e) => setTitle(e.target.value)} className="w-full rounded border border-border-subtle bg-bg-secondary p-2" />
+              : <div className="flex items-center gap-2" role="group" aria-label={zh ? '投递方式' : 'Delivery mode'}>
+                {(['steer', 'queue'] as const).map((mode) => <button key={mode} type="button"
+                  aria-pressed={deliveryMode === mode} onClick={() => setDeliveryMode(mode)}
+                  className={button + (deliveryMode === mode ? ' bg-accent/10 text-accent' : ' text-text-tertiary')}>
+                  {mode === 'steer' ? (zh ? '引导（默认）' : 'Steer (default)') : (zh ? '排队' : 'Queue')}
+                </button>)}
+              </div>}
             <textarea aria-label={zh ? '消息内容' : 'Message'} value={text} maxLength={16000}
               onChange={(e) => setText(e.target.value)} rows={3}
               className="w-full resize-y rounded border border-border-subtle bg-bg-secondary p-2" />
-            <button className={button + ' bg-accent/10 text-accent'} disabled={!durable || !target || !text.trim() || busy}
+            <button className={button + ' bg-accent/10 text-accent'} disabled={!durable || !target || !text.trim() || (target === '__new__' && !title.trim()) || busy}
               onClick={() => void run(async () => {
-                await bridge.sendConversationMessage(id!, target, text, crypto.randomUUID());
+                const fingerprint = JSON.stringify([id, target, title.trim(), text, deliveryMode]);
+                if (requestKey.current?.fingerprint !== fingerprint) {
+                  requestKey.current = { fingerprint, key: crypto.randomUUID() };
+                }
+                const key = requestKey.current.key;
+                if (target === '__new__') {
+                  await bridge.createConversation(id!, title.trim(), text, key);
+                  await useSessionStore.getState().fetchSessions();
+                  setTitle('');
+                } else {
+                  await bridge.sendConversationMessage(id!, target, text, key, deliveryMode);
+                }
+                requestKey.current = null;
                 setText('');
-              })}>{zh ? '发送' : 'Send'}</button>
-            {messages.map((message) => <article key={message.id} className="rounded border border-border-subtle p-3 space-y-2">
+              })}>{target === '__new__' ? (zh ? '创建并启动' : 'Create and start') : (zh ? '发送' : 'Send')}</button>
+            {messages.filter((m) => m.sourceId === id || m.targetId === id).map((message) => <article key={message.id} className="rounded border border-border-subtle p-3 space-y-2">
               <div className="flex items-start justify-between gap-2">
                 <span className="min-w-0 break-words">{label(message.sourceId)} → {label(message.targetId)}</span>
-                <span className="shrink-0 text-text-tertiary">{statuses[message.status]}</span>
+                <span className="shrink-0 text-text-tertiary">{conversationMessageStatus(message, zh)}</span>
               </div>
               <p className="whitespace-pre-wrap break-words max-h-32 overflow-y-auto">{message.text}</p>
               {message.detail && <p className="text-amber-500 break-words">{message.detail}</p>}
               <button className={button + ' text-accent'} onClick={() => {
-                useSessionStore.getState().setSelectedSession(message.targetId); setPanel(null);
+                window.dispatchEvent(new CustomEvent('blackbox:open-session', {
+                  detail: { sessionId: message.targetId },
+                }));
+                setPanel(null);
               }}>{zh ? '打开目标会话' : 'Open target'}</button>
             </article>)}
           </> : <>
