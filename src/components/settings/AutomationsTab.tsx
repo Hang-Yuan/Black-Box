@@ -1,3 +1,4 @@
+import { needsCompletionReview } from '../../lib/automation-output';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -92,6 +93,10 @@ function runStatusPresentation(status: string, t: (key: string) => string) {
         className: 'bg-error/15 text-error',
         dotClassName: 'bg-error',
       };
+    case 'REVIEW_PENDING':
+      return { label: t('automations.status.reviewPending'), className: 'bg-warning/15 text-warning', dotClassName: 'bg-warning' };
+    case 'REVIEWING':
+      return { label: t('automations.status.reviewing'), className: 'bg-accent/15 text-accent', dotClassName: 'bg-accent animate-pulse-soft' };
     case 'RUNNING':
       return {
         label: t('automations.status.running'),
@@ -120,7 +125,7 @@ function runStatusPresentation(status: string, t: (key: string) => string) {
 }
 
 function isUnreadAutomationResult(run: AutomationRun): boolean {
-  return !run.readAt && ['SUCCEEDED', 'NEEDS_ATTENTION', 'RESOLVED', 'FAILED', 'RECOVERED', 'PENDING_REVIEW']
+  return !run.readAt && ['SUCCEEDED', 'NEEDS_ATTENTION', 'RESOLVED', 'FAILED', 'RECOVERED', 'PENDING_REVIEW', 'REVIEW_PENDING']
     .includes(run.status.toUpperCase());
 }
 
@@ -131,7 +136,7 @@ function AutomationRunStatusBadges({
   run: AutomationRun;
   t: (key: string) => string;
 }) {
-  const presentation = runStatusPresentation(run.status, t);
+  const presentation = runStatusPresentation(needsCompletionReview(run) ? 'REVIEW_PENDING' : run.status, t);
   return (
     <div className="flex shrink-0 items-center justify-end gap-2 whitespace-nowrap">
       <span className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[9px] font-medium ${presentation.className}`}>
@@ -479,7 +484,7 @@ export function AutomationsTab({ standalone = false, onClose }: AutomationsTabPr
       if (!session) {
         throw new Error(t('automations.continueUnavailable'));
       }
-      if (run.status === 'RUNNING') {
+      if ((['RUNNING', 'REVIEWING'].includes(run.status))) {
         const automationSessions = useAutomationSessionStore.getState();
         automationSessions.replaceActive([
           ...Array.from(automationSessions.activeBySession.values()).filter(
@@ -1054,7 +1059,7 @@ export function AutomationsTab({ standalone = false, onClose }: AutomationsTabPr
           {recentRuns.map((run, index) => (
             <details key={run.runId} className="rounded-lg border border-border-subtle bg-bg-card px-3 py-2"
               ref={(element) => {
-                if (element && index === 0 && run.status !== 'RUNNING' && !element.dataset.autoOpened) {
+                if (element && index === 0 && !['RUNNING', 'REVIEWING'].includes(run.status) && !element.dataset.autoOpened) {
                   element.open = true;
                   element.dataset.autoOpened = 'true';
                 }
@@ -1153,7 +1158,7 @@ export function AutomationsTab({ standalone = false, onClose }: AutomationsTabPr
                   <div className="flex items-center justify-between gap-3">
                     <div className="text-[10px] font-semibold uppercase tracking-wide text-text-tertiary">{t('automations.worktree')}</div>
                     <div className="flex items-center gap-3">
-                      {!run.worktreeCleanedAt && run.status !== 'RUNNING' && !run.worktreeBranchName && (
+                      {!run.worktreeCleanedAt && !['RUNNING', 'REVIEWING'].includes(run.status) && !run.worktreeBranchName && (
                         <button onClick={() => setBranchEditor({ runId: run.runId, name: defaultWorktreeBranchName(run) })}
                           className="text-[10px] text-accent hover:underline">{t('automations.createBranchHere')}</button>
                       )}
@@ -1343,17 +1348,18 @@ export function AutomationsTab({ standalone = false, onClose }: AutomationsTabPr
                   })()}
                 </div>
               )}
+              {needsCompletionReview(run) && <p className="mt-2 text-[11px] text-warning">{t('automations.reviewPendingHint')}</p>}
               <div className="mt-3 max-h-80 overflow-y-auto rounded-md bg-bg-secondary p-3">
                 <MarkdownRenderer
                   content={stripFinalInboxDirective(run.output)
                     || run.error
-                    || (run.status === 'RUNNING' ? t('automations.stillRunning') : run.summary || t('automations.noReport'))}
+                    || ((['RUNNING', 'REVIEWING'].includes(run.status)) ? t('automations.stillRunning') : run.summary || t('automations.noReport'))}
                   basePath={run.executionCwd || run.sourceCwd || undefined}
                   className="text-[11px] leading-5 text-text-muted prose-p:my-2 prose-headings:my-3"
                 />
               </div>
               <div className="mt-2 flex justify-end gap-3">
-                {run.status === 'RUNNING' ? (
+                {(['RUNNING', 'REVIEWING'].includes(run.status)) ? (
                   <button onClick={() => {
                     if (window.confirm(t('automations.stopConfirm'))) {
                       bridge.cancelAutomationRun(run.runId).then(load).catch((reason) => setError(String(reason)));
@@ -1361,11 +1367,11 @@ export function AutomationsTab({ standalone = false, onClose }: AutomationsTabPr
                   }} className="text-[11px] text-red-500 hover:text-red-400">{t('automations.stop')}</button>
                 ) : (
                   <>
-                    {run.status === 'FAILED' && !run.retryOfRunId && run.scheduledAt && (
+                    {run.status === 'FAILED' && !needsCompletionReview(run) && !run.retryOfRunId && run.scheduledAt && (
                       <button disabled={retryingRunId === run.runId} onClick={() => void retryRun(run.runId, true)}
                         className="text-[11px] text-accent disabled:opacity-50">{t('automations.recoveryAuthorize')}</button>
                     )}
-                    {run.status === 'FAILED' && !run.retryOfRunId && (
+                    {(needsCompletionReview(run) || (run.status === 'FAILED' && !run.retryOfRunId)) && (
                       <button
                         disabled={retryingRunId === run.runId}
                         onClick={() => void retryRun(run.runId)}
@@ -1373,7 +1379,7 @@ export function AutomationsTab({ standalone = false, onClose }: AutomationsTabPr
                       >
                         {retryingRunId === run.runId
                           ? t('automations.retrying')
-                          : t('automations.retry')}
+                          : t(needsCompletionReview(run) ? 'automations.recheck' : 'automations.retry')}
                       </button>
                     )}
                     {run.sessionId && (

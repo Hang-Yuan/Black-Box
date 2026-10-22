@@ -141,7 +141,7 @@ fn claim_ready_in(
             }
         }
         let phase = match status.as_deref() {
-            Some("NEEDS_ATTENTION" | "PENDING_REVIEW") => Some("VERDICT_PENDING"),
+            Some("NEEDS_ATTENTION" | "PENDING_REVIEW" | "REVIEW_PENDING" | "REVIEWING") => Some("VERDICT_PENDING"),
             Some("FAILED" | "CANCELLED") => Some("FAILED"),
             Some("SUCCEEDED" | "RECOVERED" | "RESOLVED") if catchup.is_some() => Some("COMPLETE"),
             _ => None,

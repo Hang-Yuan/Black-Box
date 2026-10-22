@@ -22,3 +22,10 @@ export function stripFinalInboxDirective(output: string): string {
     || suffix.split(/\r?\n/).length !== 1) return output;
   return output.slice(0, start).trimEnd();
 }
+
+// Older builds used this exact budget only for the tool-free verifier. Keep
+// the task report available and route recovery to verification, not replay.
+export function needsCompletionReview(run: { status: string; output: string; error?: string | null }): boolean {
+  return run.status === 'REVIEW_PENDING' || (run.status === 'FAILED' && !!run.output.trim()
+    && run.error === "API Error: Claude's response exceeded the 2048 output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.");
+}

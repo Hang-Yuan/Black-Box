@@ -138,6 +138,11 @@ describe('global task activity', () => {
     }];
     input.automations = [
       {
+        id: 'verification', title: 'Verification', definitionStatus: 'ACTIVE',
+        runStatus: 'REVIEW_PENDING', scheduleKind: 'cron', activeRunId: null,
+        running: false, unreadRuns: 1, nextRunAt: 30, lastRunAt: 20, updatedAt: 25,
+      },
+      {
         id: 'attention', title: 'Attention', definitionStatus: 'ACTIVE',
         runStatus: 'NEEDS_ATTENTION', scheduleKind: 'cron', activeRunId: 'run-1',
         running: false, unreadRuns: 1, nextRunAt: 30, lastRunAt: 20, updatedAt: 25,
@@ -180,6 +185,7 @@ describe('global task activity', () => {
       paused: 'paused',
       failed: 'failed',
       attention: 'waiting_user',
+      verification: 'resume_pending',
       succeeded: 'completed',
       legacy: 'completed',
       recovered: 'completed',

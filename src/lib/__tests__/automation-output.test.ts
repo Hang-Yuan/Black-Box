@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { stripFinalInboxDirective } from '../automation-output';
+import { needsCompletionReview, stripFinalInboxDirective } from '../automation-output';
 
 describe('scheduled output presentation', () => {
+  it('offers verification-only recovery for verifier failures, without hiding task failures', () => {
+    const legacyError = "API Error: Claude's response exceeded the 2048 output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.";
+    expect(needsCompletionReview({ status: 'REVIEW_PENDING', output: 'report' })).toBe(true);
+    expect(needsCompletionReview({ status: 'FAILED', output: 'report', error: legacyError })).toBe(true);
+    expect(needsCompletionReview({ status: 'FAILED', output: '', error: legacyError })).toBe(false);
+    expect(needsCompletionReview({ status: 'FAILED', output: 'report', error: 'Business receipt missing' })).toBe(false);
+    expect(needsCompletionReview({ status: 'CANCELLED', output: 'report', error: legacyError })).toBe(false);
+  });
   it('removes a final scheduler control directive from the visible report', () => {
     expect(stripFinalInboxDirective(
       '# Result\n\nEverything passed.\n::inbox-item{title="Done" summary="All checks passed"}',

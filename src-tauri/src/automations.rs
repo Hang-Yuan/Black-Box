@@ -5,6 +5,7 @@
 //! hosted by the desktop app, matching Codex's documented app-running model.
 
 pub mod recovery;
+mod completion_review;
 mod run_contract;
 mod stream_activity;
 
@@ -230,7 +231,7 @@ const AUTOMATION_ACTIVITY_SUMMARY_SQL: &str = r#"
          FROM automation_runs unread
         WHERE unread.automation_id = a.id
           AND unread.read_at IS NULL
-          AND unread.status IN ('SUCCEEDED', 'NEEDS_ATTENTION', 'RESOLVED', 'FAILED', 'RECOVERED', 'PENDING_REVIEW')) AS unread_runs,
+          AND unread.status IN ('SUCCEEDED', 'NEEDS_ATTENTION', 'RESOLVED', 'FAILED', 'RECOVERED', 'PENDING_REVIEW', 'REVIEW_PENDING')) AS unread_runs,
       a.updated_at
     FROM automations a
     ORDER BY a.updated_at DESC, a.name COLLATE NOCASE ASC, a.id ASC
@@ -420,6 +421,7 @@ struct AutomationExecutionError {
     trace: Vec<AutomationTraceEvent>,
     output: String,
     recoverable_stall: bool,
+    review_pending: bool,
 }
 
 /// One lifetime for the whole run, including recovery and completion review.
@@ -509,6 +511,17 @@ impl AutomationExecutionError {
             trace: Vec::new(),
             output: String::new(),
             recoverable_stall: false,
+            review_pending: false,
+        }
+    }
+
+    fn status(&self) -> &'static str {
+        if self.message == "Automation cancelled by user" {
+            "CANCELLED"
+        } else if self.review_pending {
+            "REVIEW_PENDING"
+        } else {
+            "FAILED"
         }
     }
 }
@@ -1358,7 +1371,7 @@ pub(crate) fn has_running_automation() -> Result<bool, String> {
     let connection = open_database()?;
     let running: i64 = connection
         .query_row(
-            "SELECT COUNT(*) FROM automation_runs WHERE status='RUNNING'",
+            "SELECT COUNT(*) FROM automation_runs WHERE status IN ('RUNNING','REVIEWING')",
             [],
             |row| row.get(0),
         )
@@ -1893,7 +1906,7 @@ fn query_summary(
             .map_err(|e| e.to_string())?;
     let unread_runs: u32 = connection
         .query_row(
-            "SELECT COUNT(*) FROM automation_runs WHERE automation_id=?1 AND read_at IS NULL AND status IN ('SUCCEEDED','NEEDS_ATTENTION','RESOLVED','FAILED','RECOVERED','PENDING_REVIEW')",
+            "SELECT COUNT(*) FROM automation_runs WHERE automation_id=?1 AND read_at IS NULL AND status IN ('SUCCEEDED','NEEDS_ATTENTION','RESOLVED','FAILED','RECOVERED','PENDING_REVIEW','REVIEW_PENDING')",
             params![definition.id],
             |row| row.get(0),
         )
@@ -3894,6 +3907,7 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
             trace,
             output: String::new(),
             recoverable_stall: false,
+            review_pending: false,
         });
     }
     match final_output {
@@ -3911,6 +3925,7 @@ fn parse_stream_execution(stdout: &str) -> Result<AutomationExecution, Automatio
             trace,
             output: String::new(),
             recoverable_stall: false,
+            review_pending: false,
         }),
     }
 }
@@ -3971,8 +3986,9 @@ async fn invoke_claude(
     session_target: &AutomationSessionTarget,
     prompt_override: Option<&str>,
     control: &mut AutomationRunControl,
-    review_only: bool,
+    review_attempt: Option<usize>,
 ) -> Result<AutomationExecution, AutomationExecutionError> {
+    let review_only = review_attempt.is_some();
     let _ = control.remaining_time()?;
     // Scheduled runs use the exact SDK execution kernel selected for ordinary
     // conversations. A second PATH resolver can silently launch another
@@ -4047,7 +4063,7 @@ async fn invoke_claude(
         ]);
         provider_env.insert(
             "CLAUDE_CODE_MAX_OUTPUT_TOKENS".to_string(),
-            "2048".to_string(),
+            completion_review::output_budget(review_attempt.unwrap()).to_string(),
         );
     } else if let Some(contract) = &control.contract {
         // Native compaction rebuilds messages, not this launch's system prompt.
@@ -4059,7 +4075,9 @@ async fn invoke_claude(
         args.push(path.to_string_lossy().to_string());
     }
     args.extend(session_target.arguments.clone());
-    if let Some(effort) = &definition.reasoning_effort {
+    if review_only {
+        args.extend(["--effort".to_string(), "low".to_string()]);
+    } else if let Some(effort) = &definition.reasoning_effort {
         args.push("--effort".to_string());
         args.push(effort.clone());
     }
@@ -4221,9 +4239,7 @@ async fn invoke_claude(
         &mut child,
         control.cancel.clone(),
         stdout_activity_receiver,
-        control
-            .deadline
-            .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now())),
+        completion_review::invocation_timeout(control.deadline.map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now())), review_only),
         automation_inactivity_timeout(),
     )
     .await;
@@ -4249,6 +4265,7 @@ async fn invoke_claude(
                 trace,
                 output,
                 recoverable_stall: failure.is_recoverable_stall(),
+                review_pending: false,
             });
         }
     };
@@ -4266,6 +4283,7 @@ async fn invoke_claude(
             trace: execution.trace,
             output: execution.output,
             recoverable_stall: false,
+            review_pending: false,
         });
     }
     Ok(execution)
@@ -4306,6 +4324,7 @@ fn automation_exit_error(
         trace,
         output,
         recoverable_stall: false,
+        review_pending: false,
     }
 }
 
@@ -4562,7 +4581,7 @@ async fn execute_automation_session(
             target,
             prompt.as_deref(),
             &mut control,
-            false,
+            None,
         )
         .await;
         let mut execution = match result {
@@ -4613,56 +4632,10 @@ async fn execute_automation_session(
             // The same configured receipt is required for success and attention.
             vec![reason]
         } else {
-            let review_prompt = match control
-                .contract
-                .as_ref()
-                .expect("cron contract")
-                .review_prompt(&execution.output)
-            {
-                Ok(prompt) => prompt,
-                Err(message) => {
-                    return Err(with_execution_history(
-                        AutomationExecutionError::new(message),
-                        Some(execution),
-                    ))
-                }
-            };
-            let review_id = uuid::Uuid::new_v4().to_string();
-            let review_target = AutomationSessionTarget {
-                session_id: review_id.clone(),
-                arguments: vec!["--session-id".into(), review_id],
-                creates_new_session: true,
-            };
-            // A bounded, stateless, tool-free check sees the exact original
-            // request and only this candidate report, never recursive summaries.
-            let review = match invoke_claude(
-                definition,
-                scheduled_at,
-                run_id,
-                execution_cwd,
-                &review_target,
-                Some(&review_prompt),
-                &mut control,
-                true,
-            )
-            .await
-            {
-                Ok(review) => review,
-                Err(error) => return Err(with_execution_history(error, Some(execution))),
-            };
-            match control
-                .contract
-                .as_ref()
-                .expect("cron contract")
-                .validate_review(&execution.output, &review.output)
-            {
+            match completion_review::check(definition, scheduled_at, run_id, execution_cwd,
+                &mut execution, &mut control).await {
                 Ok(missing) => missing,
-                Err(message) => {
-                    return Err(with_execution_history(
-                        AutomationExecutionError::new(message),
-                        Some(execution),
-                    ))
-                }
+                Err(error) => return Err(with_execution_history(error, Some(execution))),
             }
         };
         if missing.is_empty() {
@@ -5177,6 +5150,13 @@ async fn execute_automation(
             Err(error) => Err(AutomationExecutionError::new(error)),
         },
     };
+    persist_automation_result(&definition, &run_id, scheduled_at, started_at, retry_of_run_id.as_deref(), result);
+}
+
+fn persist_automation_result(
+    definition: &AutomationDefinition, run_id: &str, scheduled_at: Option<i64>, started_at: i64,
+    retry_of_run_id: Option<&str>, result: Result<AutomationExecution, AutomationExecutionError>,
+) {
     let finished_at = now_ms();
     if let Ok(connection) = open_database() {
         match result {
@@ -5203,7 +5183,7 @@ async fn execute_automation(
                     );
                 } else if let Some((title, summary)) = attention {
                     let _ = connection.execute(
-                        "UPDATE automation_runs SET status='NEEDS_ATTENTION',title=?2,summary=?3,output=?4,trace_json=?5,finished_at=?6 WHERE run_id=?1",
+                        "UPDATE automation_runs SET status='NEEDS_ATTENTION',error=NULL,title=?2,summary=?3,output=?4,trace_json=?5,finished_at=?6 WHERE run_id=?1",
                         params![run_id, title, summary, execution.output, trace_json, finished_at],
                     );
                     let _ = connection.execute(
@@ -5214,7 +5194,7 @@ async fn execute_automation(
                     let (title, summary) =
                         parse_inbox_directive(&execution.output, &definition.name);
                     let _ = connection.execute(
-                        "UPDATE automation_runs SET status='SUCCEEDED',title=?2,summary=?3,output=?4,trace_json=?5,finished_at=?6 WHERE run_id=?1",
+                        "UPDATE automation_runs SET status='SUCCEEDED',error=NULL,title=?2,summary=?3,output=?4,trace_json=?5,finished_at=?6 WHERE run_id=?1",
                         params![run_id, title, summary, execution.output, trace_json, finished_at],
                     );
                     let _ = connection.execute(
@@ -5238,13 +5218,9 @@ async fn execute_automation(
             Err(error) => {
                 let trace_json =
                     serde_json::to_string(&error.trace).unwrap_or_else(|_| "[]".to_string());
+                let status = error.status();
                 let message = error.message;
                 let output = error.output;
-                let status = if message == "Automation cancelled by user" {
-                    "CANCELLED"
-                } else {
-                    "FAILED"
-                };
                 let _ = connection.execute(
                     "UPDATE automation_runs SET status=?2,error=?3,summary=?3,output=?4,trace_json=?5,finished_at=?6 WHERE run_id=?1",
                     params![run_id, status, message, output, trace_json, finished_at],
@@ -5361,6 +5337,8 @@ fn recover_interrupted_runs() -> Result<usize, String> {
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
+    transaction.execute("UPDATE automation_runs SET status='REVIEW_PENDING' WHERE status='REVIEWING'", []).map_err(|e| e.to_string())?;
+    transaction.execute("UPDATE automations SET active_run_id=NULL WHERE active_run_id IN (SELECT run_id FROM automation_runs WHERE status='REVIEW_PENDING')", []).map_err(|e| e.to_string())?;
     let interrupted = {
         let mut statement = transaction
             .prepare(
@@ -5518,6 +5496,15 @@ pub fn retry_automation_run(run_id: String, catch_up: Option<bool>) -> Result<St
         .map_err(|error| error.to_string())?;
     let (automation_id, status, scheduled_at, retry_of_run_id, recovered_by_run_id) =
         target.ok_or_else(|| "Automation run does not exist".to_string())?;
+    if status == "REVIEW_PENDING" || completion_review::is_legacy_failure(&connection, &run_id)? {
+        if catch_up.unwrap_or(false) {
+            return Err("This run only needs completion verification; task backfill is not required".into());
+        }
+        drop(connection);
+        let review = completion_review::claim(&run_id)?;
+        tauri::async_runtime::spawn(completion_review::recheck(review));
+        return Ok(run_id);
+    }
     if retry_of_run_id.is_some() {
         return Err("Retry the original failed automation run".to_string());
     }
@@ -5560,7 +5547,7 @@ pub fn cancel_automation_run(run_id: String) -> Result<(), String> {
         )
         .optional()
         .map_err(|error| error.to_string())?;
-    if status.as_deref() != Some("RUNNING") {
+    if !matches!(status.as_deref(), Some("RUNNING" | "REVIEWING")) {
         return Err("Automation run is not running".to_string());
     }
     let sender = run_cancellations()
@@ -5635,7 +5622,16 @@ fn query_automation_runs(
         "SELECT run_id,automation_id,session_id,status,read_at,title,summary,output,trace_json,error,source_cwd,execution_cwd,base_commit,source_head_commit,worktree_input_snapshot_ref,worktree_input_snapshot_at,worktree_included_files,worktree_cleaned_at,worktree_snapshot_ref,worktree_snapshot_commit,worktree_snapshot_at,worktree_branch_name,worktree_branch_at,scheduled_at,started_at,finished_at,archived_reason,retry_of_run_id,recovered_by_run_id,recovered_at,recovery_evidence,attention_resolved_at,attention_resolution FROM automation_runs ORDER BY started_at DESC LIMIT ?1"
     };
     let mut statement = connection.prepare(sql).map_err(|e| e.to_string())?;
-    let mapper = |row: &rusqlite::Row<'_>| {
+    let rows = if let Some(id) = automation_id {
+        statement.query_map(params![id, limit], map_automation_run)
+    } else {
+        statement.query_map(params![limit], map_automation_run)
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+fn map_automation_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<AutomationRun> {
         Ok(AutomationRun {
             run_id: row.get(0)?,
             automation_id: row.get(1)?,
@@ -5675,14 +5671,11 @@ fn query_automation_runs(
             attention_resolved_at: row.get(31)?,
             attention_resolution: row.get(32)?,
         })
-    };
-    let rows = if let Some(id) = automation_id {
-        statement.query_map(params![id, limit], mapper)
-    } else {
-        statement.query_map(params![limit], mapper)
-    }
-    .map_err(|e| e.to_string())?;
-    Ok(rows.filter_map(Result::ok).collect())
+}
+
+fn query_automation_run(connection: &Connection, run_id: &str) -> Result<AutomationRun, String> {
+    connection.query_row("SELECT run_id,automation_id,session_id,status,read_at,title,summary,output,trace_json,error,source_cwd,execution_cwd,base_commit,source_head_commit,worktree_input_snapshot_ref,worktree_input_snapshot_at,worktree_included_files,worktree_cleaned_at,worktree_snapshot_ref,worktree_snapshot_commit,worktree_snapshot_at,worktree_branch_name,worktree_branch_at,scheduled_at,started_at,finished_at,archived_reason,retry_of_run_id,recovered_by_run_id,recovered_at,recovery_evidence,attention_resolved_at,attention_resolution FROM automation_runs WHERE run_id=?1", params![run_id], map_automation_run)
+        .map_err(|e| format!("Cannot read completion review run: {e}"))
 }
 
 fn cap_review_text(value: String, limit: usize) -> (String, bool) {
@@ -6318,7 +6311,7 @@ pub fn create_automation_worktree_branch(
         .map_err(|error| error.to_string())?;
     let (automation_id, source_cwd, execution_cwd, status, cleaned_at, stored_branch) =
         record.ok_or_else(|| "Automation run not found".to_string())?;
-    if status == "RUNNING" {
+    if matches!(status.as_str(), "RUNNING" | "REVIEWING") {
         return Err("Stop the automation before creating a worktree branch".to_string());
     }
     if cleaned_at.is_some() {
@@ -6401,13 +6394,13 @@ pub fn mark_all_automation_runs_read() -> Result<u64, String> {
     let now = now_ms();
     let updated = transaction
         .execute(
-            "UPDATE automation_runs SET read_at=?1 WHERE read_at IS NULL AND status IN ('SUCCEEDED','NEEDS_ATTENTION','RESOLVED','FAILED','RECOVERED','PENDING_REVIEW')",
+            "UPDATE automation_runs SET read_at=?1 WHERE read_at IS NULL AND status IN ('SUCCEEDED','NEEDS_ATTENTION','RESOLVED','FAILED','RECOVERED','PENDING_REVIEW','REVIEW_PENDING')",
             params![now],
         )
         .map_err(|e| e.to_string())?;
     transaction
         .execute(
-            "UPDATE inbox_items SET read_at=?1 WHERE read_at IS NULL AND run_id IN (SELECT run_id FROM automation_runs WHERE status IN ('SUCCEEDED','NEEDS_ATTENTION','RESOLVED','FAILED','RECOVERED','PENDING_REVIEW'))",
+            "UPDATE inbox_items SET read_at=?1 WHERE read_at IS NULL AND run_id IN (SELECT run_id FROM automation_runs WHERE status IN ('SUCCEEDED','NEEDS_ATTENTION','RESOLVED','FAILED','RECOVERED','PENDING_REVIEW','REVIEW_PENDING'))",
             params![now],
         )
         .map_err(|e| e.to_string())?;
@@ -6529,7 +6522,7 @@ pub fn cleanup_automation_worktree(run_id: String) -> Result<(), String> {
                 .to_string(),
         );
     }
-    if status == "RUNNING" {
+    if matches!(status.as_str(), "RUNNING" | "REVIEWING") {
         return Err("Stop the automation before cleaning its worktree".to_string());
     }
     if cleaned_at.is_some() {
@@ -6802,6 +6795,14 @@ pub fn run_cli(arguments: &[String]) -> Result<String, String> {
             let automation_id = arguments.get(1).cloned();
             serde_json::to_string_pretty(&list_automation_runs_read_only(automation_id, Some(50))?)
                 .map_err(|e| e.to_string())
+        }
+        "recheck" => {
+            let run_id = arguments.get(1).ok_or("recheck requires a run id")?;
+            let review = completion_review::claim(run_id)?;
+            tokio::runtime::Builder::new_multi_thread().enable_all().build()
+                .map_err(|e| e.to_string())?.block_on(completion_review::recheck(review));
+            serde_json::to_string_pretty(&list_automation_runs_read_only(None, Some(500))?
+                .into_iter().find(|run| &run.run_id == run_id)).map_err(|e| e.to_string())
         }
         "review" => {
             let run_id = arguments

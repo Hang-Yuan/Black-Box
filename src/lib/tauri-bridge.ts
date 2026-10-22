@@ -691,7 +691,7 @@ export interface AutomationRun {
   runId: string;
   automationId: string;
   sessionId: string | null;
-  status: 'RUNNING' | 'SUCCEEDED' | 'NEEDS_ATTENTION' | 'RESOLVED' | 'FAILED' | 'RECOVERED' | 'CANCELLED' | 'ARCHIVED' | 'PENDING_REVIEW';
+  status: 'RUNNING' | 'SUCCEEDED' | 'NEEDS_ATTENTION' | 'RESOLVED' | 'FAILED' | 'RECOVERED' | 'CANCELLED' | 'ARCHIVED' | 'PENDING_REVIEW' | 'REVIEW_PENDING' | 'REVIEWING';
   readAt: number | null;
   title: string;
   summary: string;

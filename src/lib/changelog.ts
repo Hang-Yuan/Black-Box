@@ -19,6 +19,21 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.95', date: '2026-10-22',
+    highlights: {
+      zh: [
+        '排程完成核验使用独立推理预算；输出超限或核验异常时自动重试，保留已完成的工作',
+        '核验未完成时明确显示“执行结束 · 待核验”，报告和历史错误保持可查',
+        '支持只重新核验原报告与完成回执，无需重跑任务；兼容旧版 2048 输出上限错误',
+      ],
+      en: [
+        'Scheduled completion checks use a separate reasoning budget and retry verifier failures without replaying completed work',
+        'Incomplete verification is labeled separately, preserving the task report and error history',
+        'Retry verification against the saved report and receipts without rerunning the task, including legacy 2048-token errors',
+      ],
+    },
+  },
+  {
     version: '0.14.94', date: '2026-10-22',
     highlights: {
       zh: [

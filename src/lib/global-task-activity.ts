@@ -216,7 +216,8 @@ function workflowStatus(workflow: WorkflowActivitySource): TaskActivityStatus {
 
 function automationStatus(automation: AutomationActivitySummary): TaskActivityStatus {
   const runStatus = automation.runStatus?.toUpperCase();
-  if (automation.running || runStatus === 'RUNNING') return 'running';
+  if (automation.running || runStatus === 'RUNNING' || runStatus === 'REVIEWING') return 'running';
+  if (runStatus === 'REVIEW_PENDING') return 'resume_pending';
   if (runStatus === 'NEEDS_ATTENTION') return 'waiting_user';
   if (runStatus === 'FAILED') return 'failed';
   if (automation.definitionStatus.toUpperCase() === 'PAUSED') return 'paused';

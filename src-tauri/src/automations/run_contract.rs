@@ -12,7 +12,7 @@ use std::path::Path;
 const MAX_CONTRACT_BYTES: usize = 256 * 1024;
 const MAX_REPORT_BYTES: usize = 256 * 1024;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(super) struct RunContract {
     version: u8,
     run_id: String,
@@ -23,6 +23,21 @@ pub(super) struct RunContract {
 }
 
 impl RunContract {
+    pub(super) fn load_for_run(root: &Path, run: &super::AutomationRun) -> Result<Self, String> {
+        let path = root.join(format!("{}.json", super::sanitize_id(&run.run_id)));
+        if fs::metadata(&path).map_err(|e| e.to_string())?.len() > MAX_CONTRACT_BYTES as u64 {
+            return Err("Stored completion contract exceeds its size limit".into());
+        }
+        let contract: Self = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+            .map_err(|e| format!("Invalid stored completion contract: {e}"))?;
+        if contract.version != 1 || contract.run_id != run.run_id
+            || Some(&contract.session_id) != run.session_id.as_ref()
+            || contract.automation_id != run.automation_id || contract.scheduled_at != run.scheduled_at {
+            return Err("Stored completion contract does not match this run".into());
+        }
+        Ok(contract)
+    }
+
     pub(super) fn persist(
         root: &Path,
         run_id: &str,
@@ -125,6 +140,29 @@ pub(super) fn report_hash(report: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recheck_loads_the_frozen_request_and_rejects_another_runs_contract() {
+        let root = tempfile::tempdir().unwrap();
+        let definition = super::super::AutomationDefinition {
+            id: "task-1".into(), prompt: "Frozen original requirements".into(), ..Default::default()
+        };
+        RunContract::persist(root.path(), "run-1", "session-1", &definition, Some(42)).unwrap();
+        let mut run: super::super::AutomationRun = serde_json::from_value(json!({
+            "runId":"run-1", "sessionId":"session-1", "automationId":"task-1", "scheduledAt":42,
+            "status":"REVIEW_PENDING", "title":"Task", "summary":"", "output":"Final report",
+            "trace":[], "startedAt":43
+        })).unwrap();
+        assert!(RunContract::load_for_run(root.path(), &run).unwrap().anchor().contains("Frozen original requirements"));
+        run.session_id = Some("other-session".into());
+        assert!(RunContract::load_for_run(root.path(), &run).is_err());
+        run.session_id = Some("session-1".into());
+        run.scheduled_at = Some(41);
+        assert!(RunContract::load_for_run(root.path(), &run).is_err());
+        run.scheduled_at = Some(42);
+        run.automation_id = "other-task".into();
+        assert!(RunContract::load_for_run(root.path(), &run).is_err());
+    }
 
     #[test]
     fn contract_is_create_only_and_survives_summary_loss() {

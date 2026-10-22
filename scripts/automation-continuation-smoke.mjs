@@ -8,7 +8,7 @@ import { mkdirSync, writeFileSync, readFileSync, existsSync, realpathSync, symli
 import { join, resolve } from 'node:path';
 
 const scenario = process.argv[2] || 'lost-summary';
-const cases = ['no-default-timeout', 'lost-summary', 'compact-stall', 'compact-heartbeat-stall', 'missing-fields', 'bad-review', 'always-incomplete', 'long-run-241', 'long-run-721', 'total-timeout', 'missing-receipt'];
+const cases = ['no-default-timeout', 'lost-summary', 'compact-stall', 'compact-heartbeat-stall', 'missing-fields', 'bad-review', 'always-incomplete', 'long-run-241', 'long-run-721', 'total-timeout', 'missing-receipt', 'review-output-limit', 'review-overflow-exhausted', 'review-timeout', 'review-malformed-once', 'review-recheck', 'review-recheck-negative', 'legacy-review-recheck'];
 if (!cases.includes(scenario)) throw Error('Unknown case');
 const home = process.env.BLACKBOX_DEV_PROFILE_ROOT;
 const workspace = process.env.BLACKBOX_DEV_ISOLATION_ROOT;
@@ -25,15 +25,17 @@ mkdirSync(reportDir, { recursive: true });
 const save = (path, data) => writeFileSync(path, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
 const sha = value => createHash('sha256').update(value).digest('hex');
 const facts = ['TASK_COMPLETE', 'SYNTHETIC_X41', 'ASTER', 'T-407', '17', 'review-Q9'];
+const fixtureModel = scenario.includes('review') ? 'claude-sonnet-4-6' : 'claude-haiku-4-5-20251001';
 const prompt = 'Read fixture.txt and write its marker once to receipt.txt. Preserve any earlier successful Write. Report TASK_COMPLETE, marker SYNTHETIC_X41, owner ASTER, ticket T-407, amount 17 and unresolved review-Q9. Only this directory is authorized. No web, other files or agents.';
 writeFileSync(join(workspace, 'fixture.txt'), 'SYNTHETIC_X41\n');
 const fullReport = facts.join(' ') + '\n::inbox-item{title="Finished" summary="Required fields reported"}';
 const partialReport = 'TASK_COMPLETE SYNTHETIC_X41\n::inbox-item{title="Finished" summary="Done"}';
 let tools = 0, compacts = 0, reviews = 0, answers = 0;
+let rechecking = false;
 const requests = [];
-function respond(res, p, content, input = 1000) {
-  const stop = content.type === 'tool_use' ? 'tool_use' : 'end_turn';
-  const usage = { input_tokens: input, output_tokens: 50, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+function respond(res, p, content, input = 1000, stopOverride) {
+  const stop = stopOverride || content.type === 'tool_use' ? 'tool_use' : 'end_turn';
+  const usage = { input_tokens: input, output_tokens: stopOverride === 'max_tokens' ? p.max_tokens : 50, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
   if (!p.stream) {
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: randomUUID(), type: 'message', role: 'assistant', model: p.model, content: [content], stop_reason: stop, usage }));
     return;
@@ -44,7 +46,7 @@ function respond(res, p, content, input = 1000) {
   event('content_block_start', { index: 0, content_block: content.type === 'text' ? { type: 'text', text: '' } : { ...content, input: {} } });
   event('content_block_delta', { index: 0, delta: content.type === 'text' ? { type: 'text_delta', text: content.text } : { type: 'input_json_delta', partial_json: JSON.stringify(content.input) } });
   event('content_block_stop', { index: 0 });
-  event('message_delta', { delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: 50 } });
+  event('message_delta', { delta: { stop_reason: stop, stop_sequence: null }, usage: { output_tokens: usage.output_tokens } });
   event('message_stop', {});
   res.end();
 }
@@ -60,11 +62,19 @@ const server = createServer(async (req, res) => {
     const review = last.includes('Black Box completion review.');
     const compact = messages.includes('Black Box automatic compaction budget:');
     const anchor = JSON.stringify(p.system || []).includes(prompt);
-    requests.push({ review, compact, anchor, tools: (p.tools || []).map(t => t.name), model: p.model });
+    requests.push({ review, compact, anchor, tools: (p.tools || []).map(t => t.name), model: p.model, maxTokens: p.max_tokens, effort: p.output_config?.effort });
     if (review) {
       reviews++;
+      if (scenario === 'review-timeout') return;
+      if (scenario === 'review-overflow-exhausted' || (scenario.includes('review-recheck') && !rechecking) || (scenario === 'review-output-limit' && p.max_tokens < 16384)) {
+        respond(res, p, { type: 'text', text: 'Checking final report coverage.' }, 1000, 'max_tokens');
+        return;
+      }
+      if (scenario === 'review-malformed-once' && reviews === 1) {
+        respond(res, p, { type: 'text', text: 'unparseable verdict' }); return;
+      }
       const data = JSON.parse(last.slice(last.lastIndexOf('\n{')));
-      const complete = facts.every(f => data.candidate_report.includes(f)) && scenario !== 'always-incomplete';
+      const complete = facts.every(f => data.candidate_report.includes(f)) && scenario !== 'always-incomplete' && scenario !== 'review-recheck-negative';
       respond(res, p, { type: 'text', text: JSON.stringify({ run_id: data.contract.run_id, report_sha256: scenario === 'bad-review' ? 'stale' : sha(data.candidate_report), complete, missing: complete ? [] : ['The requested owner, ticket, amount and unresolved review must appear in the final report.'] }) });
       return;
     }
@@ -100,13 +110,13 @@ mkdirSync(join(home, '.local', 'bin'), { recursive: true });
 const launcher = join(home, '.local', 'bin', 'claude');
 if (!existsSync(launcher)) symlinkSync(realpathSync(cli), launcher);
 save(join(config, 'cli-pin.json'), { path: launcher });
-save(join(config, 'providers.json'), { version: 4, defaultApi: 'fixture', activeProviderId: 'fixture', defaultMainModel: 'haiku', defaultAuxiliaryModel: 'haiku', providers: [{ id: 'fixture', name: 'Offline fixture', baseUrl: url, apiFormat: 'anthropic', authScheme: 'x-api-key', apiKey: 'offline-fixture-only', credentialState: 'local_file', revision: 1, createdAt: Date.now(), updatedAt: Date.now(), modelMappings: ['haiku', 'sonnet', 'opus', 'fable'].map(tier => ({ tier, providerModel: 'claude-haiku-4-5-20251001' })) }] });
+save(join(config, 'providers.json'), { version: 4, defaultApi: 'fixture', activeProviderId: 'fixture', defaultMainModel: 'haiku', defaultAuxiliaryModel: 'haiku', providers: [{ id: 'fixture', name: 'Offline fixture', baseUrl: url, apiFormat: 'anthropic', authScheme: 'x-api-key', apiKey: 'offline-fixture-only', credentialState: 'local_file', revision: 1, createdAt: Date.now(), updatedAt: Date.now(), modelMappings: ['haiku', 'sonnet', 'opus', 'fable'].map(tier => ({ tier, providerModel: fixtureModel })) }] });
 const env = { ...process.env, BLACKBOX_SOCKET: `/tmp/bb-cont-${process.pid}.sock`, BLACKBOX_AUTOMATION_INACTIVITY_TIMEOUT_SECS: scenario === 'compact-heartbeat-stall' ? '35' : '6', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1' };
 delete env.BLACKBOX_AUTOMATION_TIMEOUT_SECS;
 if (scenario === 'total-timeout') env.BLACKBOX_AUTOMATION_TIMEOUT_SECS = '16';
 if (scenario === 'compact-heartbeat-stall') env.BLACKBOX_AUTOMATION_TIMEOUT_SECS = '75';
 const id = `continuation-${scenario}-${process.pid}`;
-const definition = { version: 1, id, kind: 'cron', name: id, prompt, status: 'PAUSED', rrule: 'FREQ=DAILY;BYHOUR=23;BYMINUTE=59;BYSECOND=0', model: 'claude-haiku-4-5-20251001', auxiliary_model: 'haiku', reasoning_effort: 'low', execution_environment: 'local', target: { type: 'project', projectId: workspace }, cwds: [workspace], created_at: 0, updated_at: 0 };
+const definition = { version: 1, id, kind: 'cron', name: id, prompt, status: 'PAUSED', rrule: 'FREQ=DAILY;BYHOUR=23;BYMINUTE=59;BYSECOND=0', model: fixtureModel, auxiliary_model: scenario.includes('review') ? 'sonnet' : 'haiku', reasoning_effort: scenario.startsWith('review-') ? 'high' : 'low', execution_environment: 'local', target: { type: 'project', projectId: workspace }, cwds: [workspace], created_at: 0, updated_at: 0 };
 if (scenario === 'missing-receipt') definition.completion_probe = { relative_path: 'completion.json', base_directory: 'project', json_equals: { done: 'yes' } };
 save(join(reportDir, 'definition.json'), definition);
 function run(args) {
@@ -125,6 +135,19 @@ try {
   const upsert = await run(['upsert', join(reportDir, 'definition.json')]);
   if (upsert.code) throw Error(upsert.stderr);
   outcome = await run(['run', id]);
+  if (scenario.includes('review-recheck')) {
+    save(join(reportDir, 'initial-runtime.json'), outcome);
+    const initial = JSON.parse(spawnSync('/usr/bin/sqlite3', ['-json', join(automationHome, 'automations.sqlite'), 'SELECT run_id,status,error,output FROM automation_runs'], { encoding: 'utf8' }).stdout)[0];
+    save(join(reportDir, 'initial-run.json'), initial);
+    if (initial.status !== 'REVIEW_PENDING') throw Error('Expected pending verification before retry');
+    if (scenario === 'legacy-review-recheck') {
+      const legacy = "API Error: Claude's response exceeded the 2048 output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.";
+      const result = spawnSync('/usr/bin/sqlite3', [join(automationHome, 'automations.sqlite'), `UPDATE automation_runs SET status='FAILED',error='${legacy.replaceAll("'", "''")}'`], { encoding: 'utf8' });
+      if (result.status) throw Error(result.stderr);
+    }
+    rechecking = true;
+    outcome = await run(['recheck', initial.run_id]);
+  }
 } finally { server.closeAllConnections(); server.close(); }
 save(join(reportDir, 'runtime.json'), outcome);
 const database = join(automationHome, 'automations.sqlite');
@@ -153,10 +176,11 @@ collect(join(process.env.CLAUDE_CONFIG_DIR, 'projects'));
 for (const ext of ['', '-wal', '-shm']) if (existsSync(database + ext)) copyFileSync(database + ext, join(evidence, 'automations.sqlite' + ext));
 const processes = spawnSync('/bin/ps', ['-axo', 'pid=,command='], { encoding: 'utf8' }).stdout;
 const leftovers = processes.split('\n').filter(line => (line.includes(home) || line.includes(workspace)) && !line.includes('sqlite3'));
-const expectedFailure = ['bad-review', 'always-incomplete', 'total-timeout', 'missing-receipt'].includes(scenario);
+const expectedPending = ['bad-review', 'review-overflow-exhausted', 'review-timeout'].includes(scenario);
+const expectedFailure = [ 'review-recheck-negative', 'always-incomplete', 'total-timeout', 'missing-receipt'].includes(scenario);
 const trace = JSON.parse(runs[0]?.trace_json || '[]');
 const checks = {
-  terminal: runs.length === 1 && runs[0].status === (expectedFailure ? 'FAILED' : 'SUCCEEDED'),
+  terminal: runs.length === 1 && runs[0].status === (expectedPending ? 'REVIEW_PENDING' : expectedFailure ? 'FAILED' : 'SUCCEEDED'),
   writeOnce: native.filter(x => x.type === 'Write').length === 1,
   claimReleased: claims.length === 1 && claims[0].active_run_id === null,
   singleInbox: inbox[0]?.count === 1,
@@ -168,6 +192,14 @@ if (!expectedFailure) checks.finalFields = facts.every(f => runs[0]?.output.incl
 if (scenario === 'lost-summary') checks.threeCompacts = native.filter(x => x.type === 'compact').length === 3;
 if (['compact-stall', 'compact-heartbeat-stall'].includes(scenario)) checks.recoveredOnce = trace.filter(x => x.eventType === 'runtime_recovery').length === 1;
 if (scenario === 'compact-heartbeat-stall') checks.heartbeatCannotHideStall = Date.now() - started >= 35000 && Date.now() - started < 60000;
+if (scenario.includes('review-') || scenario === 'bad-review') {
+  if (scenario.includes('review-recheck')) checks.recheckPreservesRun = runs[0]?.run_id === JSON.parse(readFileSync(join(reportDir, 'initial-run.json'))).run_id;
+  checks.noBusinessReplay = answers === 1 && tools === 1;
+  checks.mainReportPreserved = runs[0]?.output === fullReport;
+  checks.reviewEffortIsLow = requests.filter(r => r.review).every(r => r.effort === 'low');
+  checks.boundedReviewAttempts = trace.filter(x => x.eventType === 'completion_review_attempt').length === (scenario.includes('review-recheck') ? 4 : expectedPending ? 3 : 2);
+  checks.expandingOutputBudget = trace.filter(x => x.eventType === 'completion_review_attempt').every((x, i) => x.summary.includes(`max_output_tokens=${[8192, 16384, 32768, 8192][i]}`));
+}
 if (scenario === 'missing-fields') checks.repairReviewed = reviews === 2 && answers === 2;
 if (scenario.startsWith('long-run-')) {
   checks.completedAllTurns = tools === Number(scenario.slice('long-run-'.length));
