@@ -33,8 +33,10 @@ const partialReport = 'TASK_COMPLETE SYNTHETIC_X41\n::inbox-item{title="Finished
 let tools = 0, compacts = 0, reviews = 0, answers = 0;
 let rechecking = false;
 const requests = [];
+const injectedStopReasons = [];
 function respond(res, p, content, input = 1000, stopOverride) {
-  const stop = stopOverride || content.type === 'tool_use' ? 'tool_use' : 'end_turn';
+  const stop = stopOverride || (content.type === 'tool_use' ? 'tool_use' : 'end_turn');
+  if (stopOverride) injectedStopReasons.push(stop);
   const usage = { input_tokens: input, output_tokens: stopOverride === 'max_tokens' ? p.max_tokens : 50, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
   if (!p.stream) {
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: randomUUID(), type: 'message', role: 'assistant', model: p.model, content: [content], stop_reason: stop, usage }));
@@ -57,9 +59,12 @@ const server = createServer(async (req, res) => {
   if (!req.url.includes('/messages')) { res.writeHead(404).end(); return; }
   try {
     const p = JSON.parse(body), messages = JSON.stringify(p.messages || []);
-    const text = (p.messages?.at(-1)?.content || []);
-    const last = typeof text === 'string' ? text : text.filter(x => x.type === 'text').map(x => x.text).join('\n');
-    const review = last.includes('Black Box completion review.');
+    // Native CLI retries append a continuation message. Classify the entire
+    // isolated request so those retries never enter the business fixture.
+    const reviewPrompt = (p.messages || []).flatMap(message => typeof message.content === 'string'
+      ? [message.content] : (message.content || []).filter(x => x.type === 'text').map(x => x.text))
+      .find(text => text.includes('Black Box completion review.'));
+    const review = Boolean(reviewPrompt);
     const compact = messages.includes('Black Box automatic compaction budget:');
     const anchor = JSON.stringify(p.system || []).includes(prompt);
     requests.push({ review, compact, anchor, tools: (p.tools || []).map(t => t.name), model: p.model, maxTokens: p.max_tokens, effort: p.output_config?.effort });
@@ -73,7 +78,7 @@ const server = createServer(async (req, res) => {
       if (scenario === 'review-malformed-once' && reviews === 1) {
         respond(res, p, { type: 'text', text: 'unparseable verdict' }); return;
       }
-      const data = JSON.parse(last.slice(last.lastIndexOf('\n{')));
+      const data = JSON.parse(reviewPrompt.slice(reviewPrompt.lastIndexOf('\n{')));
       const complete = facts.every(f => data.candidate_report.includes(f)) && scenario !== 'always-incomplete' && scenario !== 'review-recheck-negative';
       respond(res, p, { type: 'text', text: JSON.stringify({ run_id: data.contract.run_id, report_sha256: scenario === 'bad-review' ? 'stale' : sha(data.candidate_report), complete, missing: complete ? [] : ['The requested owner, ticket, amount and unresolved review must appear in the final report.'] }) });
       return;
@@ -200,6 +205,10 @@ if (scenario.includes('review-') || scenario === 'bad-review') {
   checks.boundedReviewAttempts = trace.filter(x => x.eventType === 'completion_review_attempt').length === (scenario.includes('review-recheck') ? 4 : expectedPending ? 3 : 2);
   checks.expandingOutputBudget = trace.filter(x => x.eventType === 'completion_review_attempt').every((x, i) => x.summary.includes(`max_output_tokens=${[8192, 16384, 32768, 8192][i]}`));
 }
+if (scenario === 'review-output-limit' || scenario === 'review-overflow-exhausted' || scenario.includes('review-recheck')) {
+  checks.injectedNativeOutputLimit = injectedStopReasons.length > 0 && injectedStopReasons.every(reason => reason === 'max_tokens');
+  checks.nativeOutputLimitObserved = trace.some(x => x.eventType === 'completion_review_error' && x.summary.includes('output token maximum'));
+}
 if (scenario === 'missing-fields') checks.repairReviewed = reviews === 2 && answers === 2;
 if (scenario.startsWith('long-run-')) {
   checks.completedAllTurns = tools === Number(scenario.slice('long-run-'.length));
@@ -210,6 +219,6 @@ if (scenario === 'total-timeout') checks.sharedDeadline = Date.now() - started <
 if (scenario === 'no-default-timeout') checks.noTimeoutOverride = !Object.hasOwn(env, 'BLACKBOX_AUTOMATION_TIMEOUT_SECS');
 if (scenario === 'always-incomplete') checks.boundedRepair = reviews === 4 && answers === 4;
 if (scenario === 'missing-receipt') checks.receiptGate = reviews === 0;
-save(join(reportDir, 'report.json'), { scenario, binarySha256: sha(readFileSync(binary)), cliSha256: sha(readFileSync(cli)), durationMs: Date.now() - started, totalTimeoutOverrideSeconds: env.BLACKBOX_AUTOMATION_TIMEOUT_SECS ? Number(env.BLACKBOX_AUTOMATION_TIMEOUT_SECS) : null, externalModelCalls: 0, requests, tools, compacts, reviews, answers, checks, passed: Object.values(checks).every(Boolean), runs, leftovers });
+save(join(reportDir, 'report.json'), { scenario, binarySha256: sha(readFileSync(binary)), cliSha256: sha(readFileSync(cli)), durationMs: Date.now() - started, totalTimeoutOverrideSeconds: env.BLACKBOX_AUTOMATION_TIMEOUT_SECS ? Number(env.BLACKBOX_AUTOMATION_TIMEOUT_SECS) : null, externalModelCalls: 0, requests, injectedStopReasons, tools, compacts, reviews, answers, checks, passed: Object.values(checks).every(Boolean), runs, leftovers });
 console.log(JSON.stringify({ scenario, checks, passed: Object.values(checks).every(Boolean), reportDir }));
 if (!Object.values(checks).every(Boolean)) process.exitCode = 1;
