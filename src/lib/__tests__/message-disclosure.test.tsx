@@ -24,6 +24,15 @@ const message = (content: string): ChatMessage => ({
 });
 
 describe('conversation message disclosures', () => {
+  it('recognizes Codex origins and keeps cross-app messages collapsed', () => {
+    const content = peerMessageText({ id: receipt, sourceId: 'codex:' + source, targetId: 'target',
+      text: 'External '.repeat(150) + 'HIDDEN_END', status: 'delivered', createdAt: 1 });
+    const html = renderToStaticMarkup(<MessageBubble message={message(content)} />);
+    expect(html).toContain('data-testid="peer-message"');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain('HIDDEN_END');
+    expect(html).not.toContain('Source conversation:');
+  });
   beforeEach(() => {
     useSettingsStore.setState({ locale: 'zh' });
     useSessionStore.setState({ customPreviews: { [source]: '设计讨论' }, sessions: [] });

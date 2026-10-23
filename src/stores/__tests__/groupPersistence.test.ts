@@ -4,6 +4,7 @@ vi.mock('../../lib/tauri-bridge', () => ({
   bridge: {
     loadSessionGroups: vi.fn(),
     saveSessionGroups: vi.fn(),
+    onSessionGroupsChanged: vi.fn().mockResolvedValue(() => {}),
   },
 }));
 
@@ -44,5 +45,17 @@ describe('groupPersistence', () => {
     (bridge.saveSessionGroups as ReturnType<typeof vi.fn>).mockClear();
     useGroupStore.getState().createGroup('~/ws', '新组');
     await vi.waitFor(() => expect(bridge.saveSessionGroups).toHaveBeenCalled());
+    expect(bridge.saveSessionGroups).toHaveBeenLastCalledWith(useGroupStore.getState().groups, []);
+  });
+
+  it('reloads external group changes without persisting a stale snapshot back', async () => {
+    (bridge.loadSessionGroups as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    await initGroupPersistence();
+    (bridge.saveSessionGroups as ReturnType<typeof vi.fn>).mockClear();
+    const external = [{ id: 'remote', label: 'From MCP', workspace: '~/ws', sessionIds: ['s'], pinnedInGroup: [] }];
+    (bridge.loadSessionGroups as ReturnType<typeof vi.fn>).mockResolvedValue(external);
+    await initGroupPersistence();
+    expect(useGroupStore.getState().groups).toEqual(external);
+    expect(bridge.saveSessionGroups).not.toHaveBeenCalled();
   });
 });

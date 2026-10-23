@@ -41,6 +41,7 @@ export function targetCanReceive(tab: TabSession | undefined, mode: 'steer' | 'q
  */
 export async function deliverConversationMessage(message: ConversationMessage): Promise<void> {
   const id = message.targetId;
+  if (id.startsWith('codex:')) return;
   const mode = message.deliveryMode ?? 'steer';
   const store = useChatStore.getState();
   let tab = store.getTab(id);

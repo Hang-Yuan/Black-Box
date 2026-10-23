@@ -17,6 +17,8 @@ import { DiagnosticMessage } from './DiagnosticMessage';
 import { isDiagnosticMessage } from '../../lib/message-semantics';
 import { isOpenInteraction } from '../../lib/interaction-state';
 import { useSessionStore } from '../../stores/sessionStore';
+import { useConversationToolsStore } from '../../stores/conversationToolsStore';
+import { bridge } from '../../lib/tauri-bridge';
 import {
   sanitizeAssistantTextForDisplay,
   sanitizeToolResultForDisplay,
@@ -160,7 +162,9 @@ function UserMsg({ message, deliveryLabel }: Props) {
   const [copied, setCopied] = useState(false);
   const attachments = message.attachments;
   const content = safeContent(message.content);
-  const peer = content.match(/^\[Black Box conversation message\]\nSource conversation: ([0-9a-f-]{36})\nMessage receipt: ([0-9a-f-]{36})\n[^\n]*\n\n([\s\S]*)$/i);
+  const peer = content.match(/^\[Black Box conversation message\]\nSource conversation: ((?:codex:)?[0-9a-f-]{36})\nMessage receipt: ([0-9a-f-]{36})\n[^\n]*\n\n([\s\S]*)$/i);
+  const codexTitle = useConversationToolsStore((s) => peer ? s.codexConversations.find((c) => c.id === peer[1])?.title : undefined);
+  const [peerOpenError, setPeerOpenError] = useState('');
   const peerTitle = useSessionStore((s) => peer
     ? s.customPreviews[peer[1]] || s.sessions.find((session) => session.id === peer[1])?.preview || peer[1]
     : '');
@@ -180,9 +184,13 @@ function UserMsg({ message, deliveryLabel }: Props) {
   if (peer) {
     const preview = peer[3].replace(/\s+/g, ' ').trim();
     return <div data-testid="peer-message" className="rounded-lg border border-border-subtle bg-bg-secondary px-4 py-3 text-sm min-w-0">
+      {peerOpenError && <p role="alert" className="text-xs text-red-500">{peerOpenError}</p>}
       <div className="flex items-center justify-between gap-3">
         <button className="min-w-0 truncate text-xs text-accent hover:underline" title={peerTitle}
-          onClick={() => useSessionStore.getState().setSelectedSession(peer[1])}>↗ {t('msg.peerSource')} {peerTitle}</button>
+          onClick={() => {
+            if (peer[1].startsWith('codex:')) void bridge.openCodexConversation(peer[1]).catch((e) => setPeerOpenError(String(e)));
+            else useSessionStore.getState().setSelectedSession(peer[1]);
+          }}>↗ {t('msg.peerSource')} {codexTitle ? `Codex · ${codexTitle}` : peerTitle}</button>
         <button type="button" data-testid="peer-message-toggle" aria-expanded={expanded}
           aria-controls={`peer-body-${message.id}`} onClick={() => setExpanded(!expanded)}
           className="shrink-0 text-xs text-text-secondary hover:text-text-primary">

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 const fixture = vi.hoisted(() => ({ sessions: [] as any[], messages: [] as any[], tabs: new Map(), names: {} }));
 vi.mock('../../stores/sessionStore', () => ({ useSessionStore: (select: any) => select({ sessions: fixture.sessions, customPreviews: fixture.names }) }));
-vi.mock('../../stores/conversationToolsStore', () => ({ useConversationToolsStore: (select: any) => select({ messages: fixture.messages }) }));
+vi.mock('../../stores/conversationToolsStore', () => ({ useConversationToolsStore: (select: any) => select({ messages: fixture.messages, codexConversations: [{ id: 'codex:10000000-0000-4000-8000-000000000001', title: 'Codex fixture' }] }) }));
 vi.mock('../../stores/chatStore', async (original) => ({
   ...await original<typeof import('../../stores/chatStore')>(),
   useChatStore: (select: any) => select({ tabs: fixture.tabs }),
@@ -15,6 +15,16 @@ const message: ConversationMessage = { id: 'r', sourceId: 'source', targetId: 't
 const session: SessionListItem = { id: 'target', preview: 'Review', path: '', cliResumeId: null, project: '/work', projectDir: '-work', modifiedAt: 1 };
 
 describe('compact linked conversations', () => {
+  it('keeps a Codex card clickable and binds its returned result to the receipt', () => {
+    const external = { ...message, targetId: 'codex:10000000-0000-4000-8000-000000000001' };
+    const reply = { ...message, id: 'reply', sourceId: external.targetId, targetId: message.sourceId, inReplyTo: message.id, text: 'Returned fixture' };
+    fixture.messages.push(reply);
+    expect(conversationLinkState(external, undefined, undefined, true, [reply])).toEqual({ label: '已收到回信', preview: 'Returned fixture' });
+    const html = renderToStaticMarkup(<ConversationLinks messages={[external]} />);
+    expect(html).toContain('Codex · Codex fixture');
+    expect(html).not.toMatch(/<button[^>]*\sdisabled(?:=|\s|>)/);
+    expect(html).toContain('Returned fixture');
+  });
   beforeEach(() => { fixture.sessions = [session]; fixture.messages = [message]; fixture.tabs = new Map(); fixture.names = {}; });
   it('shows one clickable row per destination and bounds a long list', () => {
     fixture.messages = [message, { ...message, id: 'later', createdAt: 101 },

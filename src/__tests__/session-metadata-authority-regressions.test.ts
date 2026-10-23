@@ -20,9 +20,10 @@ describe('session metadata authority regressions', () => {
     expect(bridge).toContain('session_metadata.json authority');
   });
 
-  it('serializes complete task-group snapshots and hydrates an intentionally empty ledger', () => {
+  it('serializes task-group edits and hydrates an intentionally empty ledger without overwriting a newer edit', () => {
     expect(persistence).toContain('groupSaveQueue = groupSaveQueue');
-    expect(persistence).toContain('if (Array.isArray(data))');
+    expect(persistence).toContain('before === revision && Array.isArray(data)');
+    expect(persistence).toContain('bridge.saveSessionGroups(snapshot, base)');
     expect(persistence).not.toContain('data.length > 0');
   });
 

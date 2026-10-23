@@ -630,66 +630,262 @@ fn load_session_groups_in(home: &Path) -> Result<Value, String> {
     })
 }
 
-fn save_session_groups_in(home: &Path, data: Value) -> Result<(), String> {
-    let next: Vec<SessionGroupMetadata> =
-        serde_json::from_value(data).map_err(|error| format!("Invalid session groups: {error}"))?;
-    let next = normalize_groups(next);
-    with_authority_lock(|| {
-        let mut authority = read_authority_unlocked(home)?;
-        let next_by_id: HashMap<String, SessionGroupMetadata> = next
-            .iter()
-            .cloned()
-            .map(|group| (group.id.clone(), group))
-            .collect();
+fn persist_groups(
+    home: &Path,
+    authority: &mut SessionMetadataAuthority,
+    next: Vec<SessionGroupMetadata>,
+) -> Result<(), String> {
+    let next_by_id: HashMap<String, SessionGroupMetadata> = next
+        .iter()
+        .cloned()
+        .map(|group| (group.id.clone(), group))
+        .collect();
 
-        for old_group in &authority.groups {
-            if !next_by_id.contains_key(&old_group.id) {
-                authority
-                    .tombstones
-                    .deleted_group_ids
-                    .insert(old_group.id.clone());
-            }
-            let next_group = next_by_id.get(&old_group.id);
-            for session_id in &old_group.session_ids {
-                if !next_group.is_some_and(|group| group.session_ids.contains(session_id)) {
-                    authority
-                        .tombstones
-                        .removed_group_memberships
-                        .insert(GroupSessionRef::new(&old_group.id, session_id));
-                }
-            }
-            for session_id in &old_group.pinned_in_group {
-                if !next_group.is_some_and(|group| group.pinned_in_group.contains(session_id)) {
-                    authority
-                        .tombstones
-                        .unpinned_in_groups
-                        .insert(GroupSessionRef::new(&old_group.id, session_id));
-                }
-            }
-        }
-
-        for next_group in &next {
+    for old_group in &authority.groups {
+        if !next_by_id.contains_key(&old_group.id) {
             authority
                 .tombstones
                 .deleted_group_ids
-                .remove(&next_group.id);
-            for session_id in &next_group.session_ids {
+                .insert(old_group.id.clone());
+        }
+        let next_group = next_by_id.get(&old_group.id);
+        for session_id in &old_group.session_ids {
+            if !next_group.is_some_and(|group| group.session_ids.contains(session_id)) {
                 authority
                     .tombstones
                     .removed_group_memberships
-                    .remove(&GroupSessionRef::new(&next_group.id, session_id));
+                    .insert(GroupSessionRef::new(&old_group.id, session_id));
             }
-            for session_id in &next_group.pinned_in_group {
+        }
+        for session_id in &old_group.pinned_in_group {
+            if !next_group.is_some_and(|group| group.pinned_in_group.contains(session_id)) {
                 authority
                     .tombstones
                     .unpinned_in_groups
-                    .remove(&GroupSessionRef::new(&next_group.id, session_id));
+                    .insert(GroupSessionRef::new(&old_group.id, session_id));
             }
         }
+    }
 
-        authority.groups = next;
-        persist_authority_unlocked(home, &mut authority)
+    for next_group in &next {
+        authority
+            .tombstones
+            .deleted_group_ids
+            .remove(&next_group.id);
+        for session_id in &next_group.session_ids {
+            authority
+                .tombstones
+                .removed_group_memberships
+                .remove(&GroupSessionRef::new(&next_group.id, session_id));
+        }
+        for session_id in &next_group.pinned_in_group {
+            authority
+                .tombstones
+                .unpinned_in_groups
+                .remove(&GroupSessionRef::new(&next_group.id, session_id));
+        }
+    }
+
+    authority.groups = next;
+    persist_authority_unlocked(home, authority)
+}
+
+fn save_session_groups_in(home: &Path, data: Value) -> Result<(), String> {
+    let next = normalize_groups(
+        serde_json::from_value(data).map_err(|e| format!("Invalid session groups: {e}"))?,
+    );
+    with_authority_lock(|| {
+        let mut authority = read_authority_unlocked(home)?;
+        persist_groups(home, &mut authority, next)
     })
+}
+
+// Apply only the UI's edits since its last snapshot. Concurrent host-tool
+// additions and moves survive unrelated drags/renames in an already-open window.
+fn merge_order(current: &[String], base: &[String], next: &[String]) -> Vec<String> {
+    let mut result: Vec<String> = current
+        .iter()
+        .filter(|id| !base.contains(id) || next.contains(id))
+        .cloned()
+        .collect();
+    for id in next.iter().filter(|id| !base.contains(id)) {
+        result.retain(|s| s != id);
+        let place = next
+            .iter()
+            .skip_while(|s| *s != id)
+            .skip(1)
+            .find_map(|anchor| result.iter().position(|s| s == anchor))
+            .unwrap_or(result.len());
+        result.insert(place, id.clone());
+    }
+    let before: Vec<_> = base.iter().filter(|id| next.contains(id)).collect();
+    let after: Vec<_> = next.iter().filter(|id| base.contains(id)).collect();
+    if before != after {
+        let mut ordered = next.iter().filter(|id| result.contains(id)).cloned();
+        result = result
+            .iter()
+            .map(|id| {
+                if next.contains(id) {
+                    ordered.next().unwrap()
+                } else {
+                    id.clone()
+                }
+            })
+            .collect();
+    }
+    result
+}
+
+fn merge_group_edits(
+    current: &[SessionGroupMetadata],
+    base: &[SessionGroupMetadata],
+    next: &[SessionGroupMetadata],
+) -> Vec<SessionGroupMetadata> {
+    let mut merged = current.to_vec();
+    merged.retain(|g| !base.iter().any(|b| b.id == g.id) || next.iter().any(|n| n.id == g.id));
+    for n in next {
+        let b = base.iter().find(|b| b.id == n.id);
+        if let Some(c) = merged.iter_mut().find(|c| c.id == n.id) {
+            if let Some(b) = b {
+                if b.label != n.label {
+                    c.label = n.label.clone();
+                }
+                if b.workspace != n.workspace {
+                    c.workspace = n.workspace.clone();
+                }
+                c.session_ids = merge_order(&c.session_ids, &b.session_ids, &n.session_ids);
+                c.pinned_in_group =
+                    merge_order(&c.pinned_in_group, &b.pinned_in_group, &n.pinned_in_group);
+            }
+        } else if b.is_none() {
+            merged.push(n.clone());
+        }
+    }
+    let owner = |groups: &[SessionGroupMetadata], id: &str| {
+        groups
+            .iter()
+            .find(|g| g.session_ids.iter().any(|s| s == id))
+            .map(|g| g.id.clone())
+    };
+    let ids: HashSet<_> = base
+        .iter()
+        .chain(next)
+        .flat_map(|g| g.session_ids.iter().cloned())
+        .collect();
+    for id in ids {
+        let target = owner(next, &id);
+        if owner(base, &id) != target {
+            for g in &mut merged {
+                if Some(&g.id) != target.as_ref() {
+                    g.session_ids.retain(|s| s != &id);
+                    g.pinned_in_group.retain(|s| s != &id);
+                }
+            }
+        }
+    }
+    let keys =
+        |groups: &[SessionGroupMetadata]| groups.iter().map(|g| g.id.clone()).collect::<Vec<_>>();
+    let order = merge_order(&keys(&merged), &keys(base), &keys(next));
+    merged.sort_by_key(|g| {
+        order
+            .iter()
+            .position(|id| id == &g.id)
+            .unwrap_or(usize::MAX)
+    });
+    normalize_groups(merged)
+}
+
+pub(crate) fn save_session_group_edits(data: Value, base: Value) -> Result<Value, String> {
+    let next: Vec<SessionGroupMetadata> =
+        serde_json::from_value(data).map_err(|e| e.to_string())?;
+    let base: Vec<SessionGroupMetadata> =
+        serde_json::from_value(base).map_err(|e| e.to_string())?;
+    let home = current_home()?;
+    with_authority_lock(|| {
+        let mut authority = read_authority_unlocked(&home)?;
+        let merged = merge_group_edits(&authority.groups, &base, &next);
+        persist_groups(&home, &mut authority, merged.clone())?;
+        serde_json::to_value(merged).map_err(|e| e.to_string())
+    })
+}
+
+fn mutate_group_in(home: &Path, operation: &str, args: &Value) -> Result<Value, String> {
+    with_authority_lock(|| {
+        let mut authority = read_authority_unlocked(home)?;
+        let mut groups = authority.groups.clone();
+        let field = |key: &str| {
+            args[key]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("Missing {key}"))
+        };
+        let id = field("group_id")?;
+        match operation {
+            "create_group" => {
+                uuid::Uuid::parse_str(id)
+                    .map_err(|_| "group_id must be a UUID (reuse it on retries)")?;
+                let label = field("label")?.trim();
+                let workspace = field("workspace")?;
+                if label.chars().count() > 200 {
+                    return Err("Group label is too long".into());
+                }
+                if let Some(g) = groups.iter().find(|g| g.id == id) {
+                    if g.label != label || g.workspace != workspace {
+                        return Err("group_id already has different properties".into());
+                    }
+                } else {
+                    groups.insert(
+                        0,
+                        SessionGroupMetadata {
+                            id: id.into(),
+                            label: label.into(),
+                            workspace: workspace.into(),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            "rename_group" => {
+                let label = field("label")?.trim();
+                if label.chars().count() > 200 {
+                    return Err("Group label is too long".into());
+                }
+                groups
+                    .iter_mut()
+                    .find(|g| g.id == id)
+                    .ok_or("Unknown group")?
+                    .label = label.into();
+            }
+            "move_conversation_to_group" => {
+                let session = field("session_id")?;
+                let workspace = field("workspace")?;
+                if id != "ungrouped" {
+                    let target = groups
+                        .iter()
+                        .find(|g| g.id == id)
+                        .ok_or("Unknown group; membership was not changed")?;
+                    if target.workspace != workspace {
+                        return Err("Group belongs to another workspace".into());
+                    }
+                }
+                for group in &mut groups {
+                    if group.id != id {
+                        group.session_ids.retain(|s| s != session);
+                        group.pinned_in_group.retain(|s| s != session);
+                    } else if !group.session_ids.iter().any(|s| s == session) {
+                        group.session_ids.push(session.into());
+                    }
+                }
+            }
+            _ => return Err("Unknown group operation".into()),
+        }
+        persist_groups(home, &mut authority, groups.clone())?;
+        serde_json::to_value(groups).map_err(|e| e.to_string())
+    })
+}
+
+pub(crate) fn mutate_group(operation: &str, args: &Value) -> Result<Value, String> {
+    mutate_group_in(&current_home()?, operation, args)
 }
 
 fn load_custom_previews_in(home: &Path) -> Result<Value, String> {
@@ -1563,6 +1759,75 @@ pub(crate) fn migrate_legacy_client_sessions() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mcp_groups_are_atomic_idempotent_and_preserve_conversations() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let id = "10000000-0000-4000-8000-000000000001";
+        let args = serde_json::json!({"group_id":id,"label":"Planning","workspace":"~/ws"});
+        super::mutate_group_in(home, "create_group", &args).unwrap();
+        super::mutate_group_in(home, "create_group", &args).unwrap();
+        let groups = super::mutate_group_in(
+            home,
+            "move_conversation_to_group",
+            &serde_json::json!({"group_id":id,"session_id":"session","workspace":"~/ws"}),
+        )
+        .unwrap();
+        assert_eq!(groups.as_array().unwrap().len(), 1);
+        assert_eq!(groups[0]["sessionIds"], serde_json::json!(["session"]));
+        assert!(super::mutate_group_in(
+            home,
+            "move_conversation_to_group",
+            &serde_json::json!({"group_id":"missing","session_id":"session","workspace":"~/ws"})
+        )
+        .is_err());
+        assert!(super::mutate_group_in(
+            home,
+            "move_conversation_to_group",
+            &serde_json::json!({"group_id":id,"session_id":"session","workspace":"~/other"})
+        )
+        .is_err());
+        assert_eq!(super::load_session_groups_in(home).unwrap(), groups);
+        let renamed = super::mutate_group_in(
+            home,
+            "rename_group",
+            &serde_json::json!({"group_id":id,"label":"Done"}),
+        )
+        .unwrap();
+        assert_eq!(renamed[0]["sessionIds"], groups[0]["sessionIds"]);
+    }
+
+    #[test]
+    fn stale_ui_rename_does_not_revert_mcp_move_or_delete_new_group() {
+        let group = |id: &str, ids: &[&str]| super::SessionGroupMetadata {
+            id: id.into(),
+            label: id.into(),
+            workspace: "~/ws".into(),
+            session_ids: ids.iter().map(|s| (*s).into()).collect(),
+            pinned_in_group: vec![],
+        };
+        let base = vec![group("a", &["s"]), group("b", &[])];
+        let current = vec![group("new", &[]), group("a", &[]), group("b", &["s"])];
+        let mut next = base.clone();
+        next[0].label = "Renamed".into();
+        let result = super::merge_group_edits(&current, &base, &next);
+        assert_eq!(
+            result.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+            vec!["new", "a", "b"]
+        );
+        assert_eq!(result[1].label, "Renamed");
+        assert!(result[1].session_ids.is_empty());
+        assert_eq!(result[2].session_ids, vec!["s"]);
+        let mut created = base.clone();
+        created.insert(0, group("local", &[]));
+        let merged = super::merge_group_edits(&current, &base, &created);
+        assert!(merged.iter().any(|g| g.id == "new"));
+        assert!(
+            merged.iter().position(|g| g.id == "local").unwrap()
+                < merged.iter().position(|g| g.id == "a").unwrap()
+        );
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -2093,19 +2358,32 @@ mod tests {
     fn conversation_permission_modes_survive_restart_and_legacy_metadata() {
         let temp = tempfile::tempdir().unwrap();
         for mode in ["bypass", "ask", "plan", "code", "auto"] {
-            save_conversation_runtime_preferences_in(temp.path(), json!({
-                FIRST: { "providerId": "relay", "selectedModel": "opus", "sessionMode": mode },
-                SECOND: { "providerId": "relay", "selectedModel": "haiku" }
-            })).unwrap();
+            save_conversation_runtime_preferences_in(
+                temp.path(),
+                json!({
+                    FIRST: { "providerId": "relay", "selectedModel": "opus", "sessionMode": mode },
+                    SECOND: { "providerId": "relay", "selectedModel": "haiku" }
+                }),
+            )
+            .unwrap();
             let loaded = load_conversation_runtime_preferences_in(temp.path()).unwrap();
             assert_eq!(loaded[FIRST]["sessionMode"], mode);
             assert!(loaded[SECOND].get("sessionMode").is_none());
             // A second authority read is independent of the first deserialized value.
-            assert_eq!(authority(temp.path()).conversation_runtime_preferences[FIRST].session_mode.as_deref(), Some(mode));
+            assert_eq!(
+                authority(temp.path()).conversation_runtime_preferences[FIRST]
+                    .session_mode
+                    .as_deref(),
+                Some(mode)
+            );
         }
-        save_conversation_runtime_preferences_in(temp.path(), json!({
-            FIRST: { "providerId": "relay", "selectedModel": "opus", "sessionMode": "unknown" }
-        })).unwrap();
+        save_conversation_runtime_preferences_in(
+            temp.path(),
+            json!({
+                FIRST: { "providerId": "relay", "selectedModel": "opus", "sessionMode": "unknown" }
+            }),
+        )
+        .unwrap();
         let loaded = load_conversation_runtime_preferences_in(temp.path()).unwrap();
         assert!(loaded[FIRST].get("sessionMode").is_none());
         assert_eq!(loaded[FIRST]["selectedModel"], "opus");

@@ -15,6 +15,7 @@ export function ConversationTools() {
   const sessions = useSessionStore((s) => s.sessions);
   const names = useSessionStore((s) => s.customPreviews);
   const messages = useConversationToolsStore((s) => s.messages);
+  const codexConversations = useConversationToolsStore((s) => s.codexConversations);
   const storeError = useConversationToolsStore((s) => s.error);
   const refresh = useConversationToolsStore((s) => s.refresh);
   const [panel, setPanel] = useState<'messages' | 'computer' | null>(null);
@@ -31,6 +32,7 @@ export function ConversationTools() {
   const durable = Boolean(id && /^[0-9a-f-]{36}$/i.test(id));
   const pending = messages.filter((m) => m.status === 'queued' || m.status === 'dispatching').length;
   const label = (sessionId: string) => names[sessionId]
+    || codexConversations.find((s) => s.id === sessionId)?.title
     || sessions.find((s) => s.id === sessionId)?.preview || sessionId;
   const run = async (action: () => Promise<unknown>) => {
     setBusy(true); setError(null);
@@ -42,6 +44,7 @@ export function ConversationTools() {
   useEffect(() => { setPanel(null); setTarget(''); setText(''); setTitle(''); setDeliveryMode('steer'); }, [id]);
   useEffect(() => {
     if (panel !== 'messages') return;
+    void useConversationToolsStore.getState().refreshCodexConversations().catch((e) => setError(String(e)));
     let stale = false;
     void bridge.loadArchivedSessions().then((value) => { if (!stale) setArchived(value); })
       .catch((e) => { if (!stale) setError(String(e)); });
@@ -104,6 +107,9 @@ export function ConversationTools() {
               <option value="__new__">{zh ? '＋ 新建并启动会话' : '+ Create and start a conversation'}</option>
               {sessions.filter((s) => s.id !== id && s.project && /^[0-9a-f-]{36}$/i.test(s.id) && !archived.includes(s.id)).map((s) =>
                 <option key={s.id} value={s.id}>{label(s.id) || (zh ? '新会话' : 'New conversation')}</option>)}
+              {codexConversations.length > 0 && <optgroup label="Codex">
+                {codexConversations.map((s) => <option key={s.id} value={s.id}>{s.title}</option>)}
+              </optgroup>}
             </select>
             {target === '__new__' ? <input aria-label={zh ? '会话标题' : 'Conversation title'}
               placeholder={zh ? '新会话标题' : 'New conversation title'} value={title} maxLength={200}
@@ -143,7 +149,9 @@ export function ConversationTools() {
               <p className="whitespace-pre-wrap break-words max-h-32 overflow-y-auto">{message.text}</p>
               {message.detail && <p className="text-amber-500 break-words">{message.detail}</p>}
               <button className={button + ' text-accent'} onClick={() => {
-                window.dispatchEvent(new CustomEvent('blackbox:open-session', {
+                if (message.targetId.startsWith('codex:')) {
+                  void bridge.openCodexConversation(message.targetId).catch((e) => setError(String(e)));
+                } else window.dispatchEvent(new CustomEvent('blackbox:open-session', {
                   detail: { sessionId: message.targetId },
                 }));
                 setPanel(null);

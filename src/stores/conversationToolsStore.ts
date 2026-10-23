@@ -5,10 +5,24 @@ import { deliverConversationMessage } from '../lib/conversation-message-delivery
 
 export const useConversationToolsStore = create<{
   messages: ConversationMessage[];
+  codexConversations: Array<{ id: string; title: string; project: string }>;
+  refreshCodexConversations: () => Promise<void>;
   error: string | null;
   refresh: () => Promise<void>;
 }>()((set, get) => ({
   messages: [],
+  codexConversations: [],
+  refreshCodexConversations: async () => {
+    if (!(await bridge.desktopBridgeStatus()).enabled) { set({ codexConversations: [] }); return; }
+    const conversations: Array<{ id: string; title: string; project: string }> = [];
+    let offset: number | null = 0;
+    do {
+      const page = await bridge.listCodexConversations('', offset);
+      conversations.push(...page.conversations);
+      offset = page.nextOffset;
+    } while (offset !== null && conversations.length < 1000);
+    set({ codexConversations: conversations });
+  },
   error: null,
   refresh: async () => {
     try {
@@ -17,10 +31,14 @@ export const useConversationToolsStore = create<{
       // Discover conversations created by a peer, without rescanning every
       // transcript on every tick for an old receipt whose target was removed.
       if (messages.some((message) => !seen.has(message.id)
+        && !message.targetId.startsWith('codex:')
         && !useSessionStore.getState().sessions.some((s) => s.id === message.targetId))) {
         await useSessionStore.getState().fetchSessions();
       }
       set({ messages, error: null });
+      if (!get().codexConversations.length && messages.some((m) => m.sourceId.startsWith('codex:') || m.targetId.startsWith('codex:'))) {
+        await get().refreshCodexConversations();
+      }
     } catch (error) { set({ error: String(error) }); }
   },
 }));

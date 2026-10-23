@@ -5,8 +5,9 @@ vi.mock('../../lib/tauri-bridge', () => ({
   bridge: {
     saveCustomPreviews: vi.fn(async (names) => { disk.names = structuredClone(names); }),
     loadCustomPreviews: vi.fn(async () => structuredClone(disk.names)),
-    saveSessionGroups: vi.fn(async (groups) => { disk.groups = structuredClone(groups); }),
+    saveSessionGroups: vi.fn(async (groups) => { disk.groups = structuredClone(groups); return structuredClone(disk.groups); }),
     loadSessionGroups: vi.fn(async () => structuredClone(disk.groups)),
+    onSessionGroupsChanged: vi.fn(async () => () => {}),
     listSessions: vi.fn(async () => []),
   },
 }));

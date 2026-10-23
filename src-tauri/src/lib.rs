@@ -4,6 +4,7 @@ mod auxiliary_model_hook;
 #[cfg(target_os = "macos")]
 mod cli_resumable_update;
 mod client_runtime;
+mod codex_bridge;
 mod commands;
 mod compaction_hook;
 mod computer_use;
@@ -12,6 +13,7 @@ mod conversation_handoff;
 mod conversation_messages;
 mod conversation_projection;
 mod debug_runtime_guard;
+mod desktop_bridge;
 mod desktop_pet;
 pub mod env_manager;
 mod events;
@@ -24,10 +26,14 @@ mod experimental_petpack;
 mod experimental_rag;
 mod experimental_sqlite_attestation;
 mod host_tools;
+
+pub fn run_conversation_mcp() -> Result<(), String> {
+    desktop_bridge::run_stdio()
+}
+mod file_reference;
 mod identity_bootstrap;
 mod mcp_manager;
 pub mod path_access;
-mod file_reference;
 mod plugin_manager;
 mod protocol;
 mod provider_catalog;
@@ -279,7 +285,10 @@ fn cli_supports_live_update(path: &str) -> bool {
     #[cfg(target_os = "macos")]
     return cli_resumable_update::supports_live_update(path);
     #[cfg(not(target_os = "macos"))]
-    { let _ = path; false }
+    {
+        let _ = path;
+        false
+    }
 }
 
 struct CliUpdateFlag;
@@ -4090,14 +4099,22 @@ async fn start_claude_session(
     if fork_session && canonical_resume_session_id.is_none() {
         return Err("Fork session requires a source resume_session_id".to_string());
     }
-    let new_session_id = params.new_session_id.as_deref().map(|raw| {
-        uuid::Uuid::parse_str(raw).map(|v| v.to_string())
-            .map_err(|_| "Invalid new conversation UUID".to_string())
-    }).transpose()?;
+    let new_session_id = params
+        .new_session_id
+        .as_deref()
+        .map(|raw| {
+            uuid::Uuid::parse_str(raw)
+                .map(|v| v.to_string())
+                .map_err(|_| "Invalid new conversation UUID".to_string())
+        })
+        .transpose()?;
     if new_session_id.is_some() && (canonical_resume_session_id.is_some() || fork_session) {
         return Err("New conversation UUID cannot be combined with resume/fork".into());
     }
-    if new_session_id.as_deref().is_some_and(|id| find_session_jsonl(id).is_some()) {
+    if new_session_id
+        .as_deref()
+        .is_some_and(|id| find_session_jsonl(id).is_some())
+    {
         return Err("Conversation already has a transcript; resume it instead".into());
     }
     // Pin the Claude session UUID up front. Besides making new-session identity
@@ -5643,7 +5660,10 @@ async fn cli_update_blockers_inner(
 
 fn require_cli_update_idle(blockers: &CliUpdateBlockers) -> Result<(), String> {
     if !blockers.active_session_ids.is_empty() {
-        return Err(format!("CLI_UPDATE_BLOCKED_SESSIONS:{}", blockers.active_session_ids.len()));
+        return Err(format!(
+            "CLI_UPDATE_BLOCKED_SESSIONS:{}",
+            blockers.active_session_ids.len()
+        ));
     }
     if blockers.running_automation {
         return Err("CLI_UPDATE_BLOCKED_AUTOMATION".to_string());
@@ -5849,7 +5869,8 @@ fn detach_session_in(home: &std::path::Path, session_id: &str) -> Result<(), Str
     // rewritten afterwards, the session remains hidden from Black Box.
     session_metadata::tombstone_deleted_session_in(home, session_id)?;
     conversation_drafts::discard_at(
-        &conversation_messages::open_at(&home.join(".blackbox/conversation-messages.sqlite"))?, session_id,
+        &conversation_messages::open_at(&home.join(".blackbox/conversation-messages.sqlite"))?,
+        session_id,
     )?;
 
     let track_path = tracked_sessions_path_in(home);
@@ -6230,7 +6251,8 @@ async fn list_sessions() -> Result<Vec<Value>, String> {
                                     "preview": preview,
                                 });
                                 if let Ok(reply) = session_unread::latest_reply(&path) {
-                                    item["latestReply"] = serde_json::to_value(reply).unwrap_or(Value::Null);
+                                    item["latestReply"] =
+                                        serde_json::to_value(reply).unwrap_or(Value::Null);
                                 }
                                 sessions.push(item);
                             }
@@ -6777,11 +6799,14 @@ async fn run_file_opener(mut command: Command, path: &str) -> Result<(), String>
     std::fs::metadata(path).map_err(|error| format!("Cannot open {path}: {error}"))?;
     command.kill_on_drop(true);
     let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
-        .await.map_err(|_| "The system file opener timed out".to_string())?
+        .await
+        .map_err(|_| "The system file opener timed out".to_string())?
         .map_err(|error| format!("Cannot launch file opener: {error}"))?;
     if !output.status.success() {
-        return Err(format!("Cannot open {path}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()));
+        return Err(format!(
+            "Cannot open {path}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
     Ok(())
 }
@@ -6789,25 +6814,52 @@ async fn run_file_opener(mut command: Command, path: &str) -> Result<(), String>
 #[tauri::command]
 async fn reveal_in_finder(path: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let command = { let mut cmd = Command::new("/usr/bin/open"); cmd.args(["-R", &path]); cmd };
+    let command = {
+        let mut cmd = Command::new("/usr/bin/open");
+        cmd.args(["-R", &path]);
+        cmd
+    };
     #[cfg(target_os = "windows")]
-    let command = { let mut cmd = Command::new("explorer");
-        cmd.args(["/select,", &path]); cmd.creation_flags(0x08000000); cmd };
+    let command = {
+        let mut cmd = Command::new("explorer");
+        cmd.args(["/select,", &path]);
+        cmd.creation_flags(0x08000000);
+        cmd
+    };
     #[cfg(target_os = "linux")]
-    let command = { let mut cmd = Command::new("xdg-open");
-        cmd.arg(std::path::Path::new(&path).parent().unwrap_or(std::path::Path::new(&path))); cmd };
+    let command = {
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(
+            std::path::Path::new(&path)
+                .parent()
+                .unwrap_or(std::path::Path::new(&path)),
+        );
+        cmd
+    };
     run_file_opener(command, &path).await
 }
 
 #[tauri::command]
 async fn open_with_default_app(path: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let command = { let mut cmd = Command::new("/usr/bin/open"); cmd.arg(&path); cmd };
+    let command = {
+        let mut cmd = Command::new("/usr/bin/open");
+        cmd.arg(&path);
+        cmd
+    };
     #[cfg(target_os = "windows")]
-    let command = { let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "start", "", &path]); cmd.creation_flags(0x08000000); cmd };
+    let command = {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", &path]);
+        cmd.creation_flags(0x08000000);
+        cmd
+    };
     #[cfg(target_os = "linux")]
-    let command = { let mut cmd = Command::new("xdg-open"); cmd.arg(&path); cmd };
+    let command = {
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(&path);
+        cmd
+    };
     run_file_opener(command, &path).await
 }
 
@@ -11592,8 +11644,8 @@ async fn update_claude_cli(
     let path = status
         .path
         .ok_or_else(|| "Claude CLI is not installed".to_string())?;
-    let live_update = lifecycle.install_method == CliInstallMethod::Native
-        && cli_supports_live_update(&path);
+    let live_update =
+        lifecycle.install_method == CliInstallMethod::Native && cli_supports_live_update(&path);
 
     // Only the versioned native installer publishes immutable binaries. All
     // other owners retain exclusive maintenance and a backend idle recheck.
@@ -13026,8 +13078,13 @@ async fn load_session_groups() -> Result<Value, String> {
 
 /// Save session groups (the grouping ledger) to disk.
 #[tauri::command]
-async fn save_session_groups(data: Value) -> Result<(), String> {
-    session_metadata::save_session_groups(data)
+async fn save_session_groups(data: Value, base: Option<Value>) -> Result<Value, String> {
+    if let Some(base) = base {
+        session_metadata::save_session_group_edits(data, base)
+    } else {
+        session_metadata::save_session_groups(data)?;
+        session_metadata::load_session_groups()
+    }
 }
 
 /// Export portable task-group, order, pin, archive, and custom-title metadata.
@@ -13602,9 +13659,16 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            // Recover old claims before either dispatcher can claim new work.
             if let Err(error) = conversation_messages::recover_interrupted() {
                 eprintln!("[BLACKBOX] Message receipt recovery failed: {error}");
             }
+            let bridge_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = desktop_bridge::start(bridge_app).await {
+                    eprintln!("[BLACKBOX] Conversation bridge unavailable: {error}");
+                }
+            });
             // titleBarStyle: "Overlay" in tauri.conf.json handles macOS traffic lights
             // and native titlebar drag/double-click-to-maximize automatically.
 
@@ -13754,6 +13818,10 @@ pub fn run() {
             conversation_messages::claim_conversation_message,
             conversation_messages::settle_conversation_message,
             host_tools::send_conversation_message,
+            desktop_bridge::desktop_bridge_status,
+            desktop_bridge::configure_desktop_bridge,
+            codex_bridge::list_codex_conversations,
+            codex_bridge::open_codex_conversation,
             host_tools::create_conversation,
             conversation_drafts::register_conversation_draft,
             conversation_drafts::discard_conversation_draft,

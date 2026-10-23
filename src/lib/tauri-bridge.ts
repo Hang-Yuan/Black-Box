@@ -1283,8 +1283,16 @@ export const bridge = {
   loadSessionGroups: () =>
     invoke<unknown[]>('load_session_groups'),
 
-  saveSessionGroups: (data: unknown[]) =>
-    invoke<void>('save_session_groups', { data }),
+  saveSessionGroups: (data: unknown[], base?: unknown[]) =>
+    invoke<unknown[]>('save_session_groups', { data, base }),
+
+  onSessionGroupsChanged: (callback: () => void) =>
+    listen('session-groups-changed', callback),
+
+  desktopBridgeStatus: () => invoke<{ enabled: boolean; running: boolean; mcpConfigured: boolean; codexAvailable: boolean }>('desktop_bridge_status'),
+  openCodexConversation: (id: string) => invoke<void>('open_codex_conversation', { id }),
+  configureDesktopBridge: (enable: boolean) => invoke<{ enabled: boolean; running: boolean; mcpConfigured: boolean; codexAvailable: boolean }>('configure_desktop_bridge', { enable }),
+  listCodexConversations: (query = '', offset = 0) => invoke<{ conversations: Array<{ id: string; threadId: string; title: string; project: string }>; nextOffset: number | null }>('list_codex_conversations', { query, offset }),
 
   exportSessionOrganization: (path: string) =>
     invoke<SessionOrganizationReport>('export_session_organization', { path }),

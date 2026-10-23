@@ -1,4 +1,5 @@
 import { useRef, useCallback, useEffect, useState } from 'react';
+import { ConversationBridgeSetting } from './ConversationBridgeSetting';
 import {
   useSettingsStore,
   type ColorTheme,
@@ -404,6 +405,7 @@ export function GeneralTab() {
 
   return (
     <div className="space-y-6">
+      <ConversationBridgeSetting />
       <section className="rounded-xl border border-border-subtle bg-bg-secondary/35 p-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>

@@ -19,6 +19,21 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.96', date: '2026-10-23',
+    highlights: {
+      zh: [
+        '连接 Codex 双向会话通道：两边都可选择对话、发送任务和关联回信',
+        '跨端消息默认引导，已加载的空闲对话可直接启动；回执区分排队、送达和待核实',
+        'MCP 支持创建、重命名 Black Box 分组并移动会话，侧边栏同步更新',
+      ],
+      en: [
+        'Connect a two-way Codex conversation channel to select chats, send tasks and return linked replies from either side',
+        'Cross-app messages steer by default and start loaded idle chats; receipts distinguish queued, delivered and uncertain delivery',
+        'Create and rename Black Box groups or move conversations through MCP, with live sidebar updates',
+      ],
+    },
+  },
+  {
     version: '0.14.95', date: '2026-10-22',
     highlights: {
       zh: [

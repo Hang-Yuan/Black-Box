@@ -5,13 +5,13 @@ import { useSettingsStore } from '../../stores/settingsStore';
 import { useConversationToolsStore } from '../../stores/conversationToolsStore';
 import { isUnreadReplyCandidate } from '../../lib/conversation-unread';
 import { conversationMessageStatus } from '../../lib/conversation-message-status';
-import type { ConversationMessage, SessionListItem } from '../../lib/tauri-bridge';
+import { bridge, type ConversationMessage, type SessionListItem } from '../../lib/tauri-bridge';
 
 export function conversationLinkState(message: ConversationMessage, session: SessionListItem | undefined,
   tab: TabSession | undefined, zh: boolean, receipts: ConversationMessage[] = []): { label: string; preview: string } {
   const label = (cn: string, en: string) => ({ label: zh ? cn : en, preview: '' });
   const preview = (text: string) => text.replace(/\s+/g, ' ').trim().slice(0, 180);
-  if (!session) return label('会话不可用', 'Conversation unavailable');
+  if (!session && !message.targetId.startsWith('codex:')) return label('会话不可用', 'Conversation unavailable');
   if (message.status === 'failed') return label('未投递', 'Not delivered');
   if (message.status === 'uncertain') return label('投递结果待核实', 'Check delivery outcome');
   if (message.status === 'cancelled') return label('已取消', 'Cancelled');
@@ -40,13 +40,15 @@ export function conversationLinkState(message: ConversationMessage, session: Ses
   if (tab?.sessionStatus === 'stopped') return label('已停止', 'Stopped');
   const reply = tab && [...tab.messages].reverse().find((m) => isUnreadReplyCandidate(m) && m.timestamp >= message.createdAt);
   if (reply) return { ...label('对方最新动态 · 暂无回信记录', 'Latest peer activity · no reply receipt'), preview: preview(reply.content) };
-  if ((session.latestReply?.at ?? 0) >= message.createdAt) return label('对方有新动态 · 暂无回信记录', 'New peer activity · no reply receipt');
+  if ((session?.latestReply?.at ?? 0) >= message.createdAt) return label('对方有新动态 · 暂无回信记录', 'New peer activity · no reply receipt');
   return { label: conversationMessageStatus(message, zh) + (zh ? '，等待回复' : ' · waiting for reply'), preview: '' };
 }
 
 export function ConversationLinks({ messages }: { messages: readonly ConversationMessage[] }) {
   const zh = useSettingsStore((s) => s.locale === 'zh');
   const receipts = useConversationToolsStore((s) => s.messages);
+  const codexConversations = useConversationToolsStore((s) => s.codexConversations);
+  const [openError, setOpenError] = useState('');
   const sessions = useSessionStore((s) => s.sessions);
   const names = useSessionStore((s) => s.customPreviews);
   const tabs = useChatStore((s) => s.tabs);
@@ -62,12 +64,15 @@ export function ConversationLinks({ messages }: { messages: readonly Conversatio
   return <section data-testid="conversation-links" aria-label={zh ? '关联会话' : 'Related conversations'}
     className="my-3 overflow-hidden rounded-xl border border-border-subtle bg-bg-secondary/50 divide-y divide-border-subtle">
     {(expanded ? links : links.slice(0, 4)).map((message) => {
+      const external = message.targetId.startsWith('codex:');
+      const codex = codexConversations.find((s) => s.id === message.targetId);
       const session = sessions.find((s) => s.id === message.targetId);
       const state = conversationLinkState(message, session, tabs.get(message.targetId), zh, receipts);
-      const title = names[message.targetId] || session?.preview || (zh ? '新会话' : 'New conversation');
+      const title = names[message.targetId] || codex?.title || session?.preview || (external ? message.targetId : (zh ? '新会话' : 'New conversation'));
       return <button key={message.targetId} data-conversation-target={message.targetId} data-conversation-message-id={message.id}
-        type="button" disabled={!session} aria-label={(zh ? '打开会话：' : 'Open conversation: ') + title}
+        type="button" disabled={!session && !external} aria-label={(zh ? '打开会话：' : 'Open conversation: ') + title}
         onClick={() => {
+          if (external) { void bridge.openCodexConversation(message.targetId).catch((e) => setOpenError(String(e))); return; }
           useSettingsStore.getState().setMainView('chat');
           window.dispatchEvent(new CustomEvent('blackbox:open-session', {
             detail: { sessionId: message.targetId },
@@ -77,7 +82,7 @@ export function ConversationLinks({ messages }: { messages: readonly Conversatio
           <path d="M17 9.5a7 7 0 0 1-7 7c-1.2 0-2.3-.3-3.3-.8L3 17l1.2-3.5A7 7 0 1 1 17 9.5Z"/>
         </svg>
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-medium text-text-primary">{title}</span>
+          <span className="block truncate text-sm font-medium text-text-primary">{external ? 'Codex · ' : ''}{title}</span>
           <span className="block truncate text-xs text-text-secondary" title={state.label}>
             {state.label}
           </span>
@@ -86,6 +91,7 @@ export function ConversationLinks({ messages }: { messages: readonly Conversatio
         <span aria-hidden className="shrink-0 text-text-tertiary">↗</span>
       </button>;
     })}
+    {openError && <p role="alert" className="px-4 py-2 text-xs text-red-500">{openError}</p>}
     {links.length > 4 && <button type="button" className="w-full px-4 py-2 text-xs text-text-secondary hover:bg-bg-tertiary"
       aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
       {expanded ? (zh ? '收起' : 'Show less') : (zh ? `查看全部 ${links.length} 个会话` : `Show all ${links.length} conversations`)}

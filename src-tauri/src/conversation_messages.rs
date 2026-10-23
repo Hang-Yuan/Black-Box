@@ -185,8 +185,8 @@ fn enqueue_related_in_transaction(
     if !["steer", "queue"].contains(&mode) {
         return Err("Invalid delivery mode".into());
     }
-    uuid::Uuid::parse_str(source).map_err(|_| "Invalid source conversation UUID")?;
-    uuid::Uuid::parse_str(target).map_err(|_| "Invalid target conversation UUID")?;
+    validate_address(source)?;
+    validate_address(target)?;
     if source == target {
         return Err("Choose a different conversation".into());
     }
@@ -241,6 +241,32 @@ pub(crate) fn enqueue(
     mode: &str,
 ) -> Result<ConversationMessage, String> {
     enqueue_at(&mut open()?, source, target, text, key, mode)
+}
+
+fn validate_address(id: &str) -> Result<(), String> {
+    let uuid = id.strip_prefix("codex:").unwrap_or(id);
+    uuid::Uuid::parse_str(uuid).map_err(|_| "Invalid conversation address".to_owned())?;
+    Ok(())
+}
+
+pub(crate) fn note_queued(id: &str, detail: &str) -> Result<(), String> {
+    open()?
+        .execute(
+            "UPDATE peer_messages SET detail=?2 WHERE id=?1 AND status='queued'",
+            params![id, detail.chars().take(1000).collect::<String>()],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn fail_queued(id: &str, detail: &str) -> Result<(), String> {
+    open()?
+        .execute(
+            "UPDATE peer_messages SET status='failed',detail=?2 WHERE id=?1 AND status='queued'",
+            params![id, detail.chars().take(1000).collect::<String>()],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub(crate) fn list_at(db: &Connection) -> Result<Vec<ConversationMessage>, String> {
@@ -341,6 +367,11 @@ pub(crate) fn claim_at(db: &Connection, id: &str) -> Result<bool, String> {
 #[tauri::command]
 pub(crate) async fn claim_conversation_message(id: String) -> Result<bool, String> {
     let message = lookup(&open()?, &id)?;
+    // Codex delivery is owned by the native adapter, never the webview's
+    // Claude dispatcher. A stale frontend must not fail or consume its receipt.
+    if message.target_id.starts_with("codex:") {
+        return Ok(false);
+    }
     if message.status != "queued" {
         return Ok(false);
     }
@@ -414,6 +445,34 @@ mod tests {
     const A: &str = "10000000-0000-4000-8000-000000000001";
     const B: &str = "10000000-0000-4000-8000-000000000002";
     const C: &str = "10000000-0000-4000-8000-000000000003";
+
+    #[test]
+    fn cross_platform_round_trips_keep_identity_and_retry_keys() {
+        for (source, target) in [
+            (A.to_owned(), format!("codex:{B}")),
+            (format!("codex:{A}"), B.to_owned()),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = open_at(&dir.path().join("mailbox.sqlite")).unwrap();
+            let task = enqueue_at(&mut db, &source, &target, "fixture", "once", "steer").unwrap();
+            assert_eq!(
+                enqueue_at(&mut db, &source, &target, "fixture", "once", "steer")
+                    .unwrap()
+                    .id,
+                task.id
+            );
+            assert!(enqueue_at(&mut db, &source, &target, "changed", "once", "steer").is_err());
+            assert!(claim_at(&db, &task.id).unwrap());
+            settle_at(&db, &task.id, "delivered", None, Some("steered".into())).unwrap();
+            assert!(enqueue_reply_at(&mut db, C, &task.id, "forged", "reply").is_err());
+            let reply = enqueue_reply_at(&mut db, &target, &task.id, "result", "reply").unwrap();
+            assert_eq!(reply.target_id, source);
+            assert_eq!(reply.in_reply_to.as_deref(), Some(task.id.as_str()));
+            assert_eq!(receipt_at(&db, &source, &task.id).unwrap().replies.len(), 1);
+            assert!(enqueue_reply_at(&mut db, &source, &reply.id, "ack", "loop").is_err());
+        }
+        assert!(validate_address("https:10000000-0000-4000-8000-000000000001").is_err());
+    }
 
     #[test]
     fn task_reply_round_trip_is_linked_durable_and_not_complete_while_queued() {

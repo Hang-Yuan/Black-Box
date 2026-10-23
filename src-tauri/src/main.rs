@@ -8,6 +8,13 @@ fn main() {
     }
 
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.as_slice() == ["--conversation-mcp"] {
+        if let Err(error) = blackbox_lib::run_conversation_mcp() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if arguments
         .first()
         .is_some_and(|value| value == "--compaction-hook")
