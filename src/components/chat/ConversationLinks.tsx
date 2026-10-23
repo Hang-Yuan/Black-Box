@@ -4,7 +4,7 @@ import { useChatStore, isSessionBusy, type TabSession } from '../../stores/chatS
 import { useSettingsStore } from '../../stores/settingsStore';
 import { useConversationToolsStore } from '../../stores/conversationToolsStore';
 import { isUnreadReplyCandidate } from '../../lib/conversation-unread';
-import { conversationMessageStatus } from '../../lib/conversation-message-status';
+import { conversationDeliveryWait, conversationMessageStatus } from '../../lib/conversation-message-status';
 import { bridge, type ConversationMessage, type SessionListItem } from '../../lib/tauri-bridge';
 
 export function conversationLinkState(message: ConversationMessage, session: SessionListItem | undefined,
@@ -15,6 +15,11 @@ export function conversationLinkState(message: ConversationMessage, session: Ses
   if (message.status === 'failed') return label('未投递', 'Not delivered');
   if (message.status === 'uncertain') return label('投递结果待核实', 'Check delivery outcome');
   if (message.status === 'cancelled') return label('已取消', 'Cancelled');
+  const wait = conversationDeliveryWait(message, zh);
+  if (wait) return wait;
+  if (message.status === 'queued' && message.targetId.startsWith('codex:')) return {
+    label: conversationMessageStatus(message, zh), preview: '',
+  };
   if (message.status === 'queued') return message.deliveryMode === 'queue'
     ? label('排队中', 'Queued')
     : isSessionBusy(tab?.sessionStatus) ? label('等待接收引导', 'Waiting to steer') : label('等待启动', 'Waiting to start');
@@ -83,7 +88,7 @@ export function ConversationLinks({ messages }: { messages: readonly Conversatio
         </svg>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium text-text-primary">{external ? 'Codex · ' : ''}{title}</span>
-          <span className="block truncate text-xs text-text-secondary" title={state.label}>
+          <span className="block truncate text-xs text-text-secondary" title={message.detail || state.label}>
             {state.label}
           </span>
           {state.preview && <span className="block truncate text-xs text-text-tertiary" title={state.preview}>{state.preview}</span>}

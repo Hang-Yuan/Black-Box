@@ -2,9 +2,87 @@
 //! starts a second app-server, edits a rollout, or changes approval settings.
 //! IPC is versioned but internal: unknown state/protocol fails closed.
 use rusqlite::{params, Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+// Match the desktop IPC transport's 256 MiB frame limit. A snapshot includes
+// the conversation history, which can exceed 32 MiB even for an idle thread.
+const MAX_IPC_FRAME_BYTES: u32 = 256 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct FrameMethod {
+    method: Option<String>,
+}
+
+// Project snapshots while deserializing: histories, reasoning, tool output and
+// attachments are skipped without allocating a second in-memory transcript.
+// Missing state stays unknown so readiness cannot accidentally become idle.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StateFrame {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    method: String,
+    version: Option<u32>,
+    source_client_id: Option<String>,
+    params: StateParams,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StateParams {
+    conversation_id: Option<String>,
+    host_id: Option<String>,
+    change: StateChange,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StateChange {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    conversation_state: Option<DeliveryState>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeliveryState {
+    id: Option<String>,
+    host_id: Option<String>,
+    cwd: Option<String>,
+    resume_state: Option<String>,
+    #[serde(default, deserialize_with = "pending_requests")]
+    requests: Option<Vec<()>>,
+    thread_runtime_status: Option<RuntimeStatus>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeStatus {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    active_flags: Option<Vec<String>>,
+}
+
+fn pending_requests<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<()>>, D::Error> {
+    let requests = Option::<Vec<serde::de::IgnoredAny>>::deserialize(deserializer)?;
+    // Preserve only absent / empty / nonempty, never approval payloads.
+    Ok(requests.map(|items| if items.is_empty() { vec![] } else { vec![()] }))
+}
+
+fn decode_frame(bytes: &[u8]) -> Result<Value, String> {
+    let method: FrameMethod = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if method.method.as_deref() == Some("thread-stream-state-changed") {
+        let state: StateFrame = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        serde_json::to_value(state).map_err(|e| e.to_string())
+    } else {
+        serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    }
+}
 
 pub(crate) fn home() -> Result<PathBuf, String> {
     std::env::var_os("CODEX_HOME")
@@ -256,15 +334,17 @@ impl DesktopIpc {
 
     async fn read_frame(&mut self) -> Result<Value, String> {
         let size = self.stream.read_u32_le().await.map_err(|e| e.to_string())?;
-        if size == 0 || size > 32 * 1024 * 1024 {
-            return Err("Unsupported Codex IPC frame size".into());
+        if size == 0 || size > MAX_IPC_FRAME_BYTES {
+            return Err(format!(
+                "Unsupported Codex IPC frame size: {size} bytes (limit {MAX_IPC_FRAME_BYTES})"
+            ));
         }
         let mut bytes = vec![0; size as usize];
         self.stream
             .read_exact(&mut bytes)
             .await
             .map_err(|e| e.to_string())?;
-        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+        decode_frame(&bytes)
     }
 
     async fn receive(&mut self) -> Result<Value, String> {
@@ -515,6 +595,108 @@ mod tests {
             delivery_action: None,
             in_reply_to: None,
         }
+    }
+
+    fn snapshot_frame(state: Value) -> Value {
+        json!({"type":"broadcast","method":"thread-stream-state-changed","version":11,
+            "sourceClientId":"fixture-owner","params":{"conversationId":THREAD,"hostId":"local",
+            "change":{"type":"snapshot","conversationState":state}}})
+    }
+
+    #[test]
+    fn snapshot_projection_keeps_readiness_but_discards_private_content() {
+        let mut source = state("active");
+        source["turns"] = json!([{"reasoning":"private reasoning", "output":"private output"}]);
+        source["requests"] = json!([{"method":"approval", "private":"private request"}]);
+        let decoded = decode_frame(&serde_json::to_vec(&snapshot_frame(source)).unwrap()).unwrap();
+        let projected = &decoded["params"]["change"]["conversationState"];
+        assert_eq!(projected["id"], THREAD);
+        assert_eq!(projected["requests"], json!([null]));
+        assert!(matches!(readiness(projected, "steer"), Readiness::Wait(_)));
+        assert!(!decoded.to_string().contains("private"));
+        assert!(projected.get("turns").is_none());
+        for key in ["requests", "resumeState", "threadRuntimeStatus"] {
+            let mut incomplete = state("idle");
+            incomplete.as_object_mut().unwrap().remove(key);
+            let decoded =
+                decode_frame(&serde_json::to_vec(&snapshot_frame(incomplete)).unwrap()).unwrap();
+            assert!(matches!(
+                readiness(&decoded["params"]["change"]["conversationState"], "steer"),
+                Readiness::Wait(_)
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn large_fragmented_snapshot_preserves_the_next_frame() {
+        let (client, mut server) = tokio::net::UnixStream::pair().unwrap();
+        let mut wire = DesktopIpc {
+            stream: client,
+            client: "fixture".into(),
+        };
+        // Match a real long conversation (> 60 MiB). Place readiness after the
+        // large history to prove it is read, not guessed from a truncated frame.
+        let mut bytes = br#"{"type":"broadcast","method":"thread-stream-state-changed","version":11,"sourceClientId":"fixture-owner","params":{"conversationId":"fixture","change":{"type":"snapshot","conversationState":{"turns":[{"content":""#.to_vec();
+        bytes.resize(bytes.len() + 64 * 1024 * 1024, b'x');
+        bytes.extend_from_slice(br#""}],"id":"fixture","hostId":"local","cwd":"/fixture","resumeState":"resumed","requests":[],"threadRuntimeStatus":{"type":"idle","activeFlags":[]}}}}}"#);
+        let writer = tokio::spawn(async move {
+            let size = (bytes.len() as u32).to_le_bytes();
+            server.write_all(&size[..2]).await.unwrap();
+            tokio::task::yield_now().await;
+            server.write_all(&size[2..]).await.unwrap();
+            for chunk in bytes.chunks(64 * 1024) {
+                server.write_all(chunk).await.unwrap();
+            }
+            let ack = br#"{"type":"response","method":"thread-follower-start-turn","result":{"result":{"turnId":"accepted"}}}"#;
+            server.write_u32_le(ack.len() as u32).await.unwrap();
+            server.write_all(ack).await.unwrap();
+        });
+        let decoded = wire.read_frame().await.unwrap();
+        assert_eq!(
+            readiness(&decoded["params"]["change"]["conversationState"], "steer"),
+            Readiness::Idle
+        );
+        assert!(decoded.to_string().len() < 1024);
+        let next = wire.read_frame().await.unwrap();
+        assert_eq!(next["result"]["result"]["turnId"], "accepted");
+        writer.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_frames_beyond_the_native_limit_before_reading_a_body() {
+        for size in [0, MAX_IPC_FRAME_BYTES + 1] {
+            let (client, mut server) = tokio::net::UnixStream::pair().unwrap();
+            let mut wire = DesktopIpc {
+                stream: client,
+                client: "fixture".into(),
+            };
+            server.write_u32_le(size).await.unwrap();
+            assert!(wire.read_frame().await.unwrap_err().contains("frame size"));
+        }
+    }
+
+    /// Explicit opt-in, read-only diagnostic. Never starts/steers a turn.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires an explicit local thread ID and a running Codex desktop"]
+    async fn live_read_only_snapshot() {
+        let id = std::env::var("BLACKBOX_CODEX_READONLY_PROBE_THREAD")
+            .expect("explicit thread ID required");
+        uuid::Uuid::parse_str(&id).unwrap();
+        let mut ipc = DesktopIpc::connect(&home().unwrap().join("ipc/ipc.sock"))
+            .await
+            .unwrap();
+        let (_, snapshot) = ipc.snapshot(&id).await.unwrap();
+        println!(
+            "{}",
+            json!({"threadId":id,"resumeState":snapshot["resumeState"],
+            "runtimeStatus":snapshot["threadRuntimeStatus"],"pendingRequests":snapshot["requests"].as_array().map(Vec::len),
+            "projectedBytes":snapshot.to_string().len(),"mutatingRequestsSent":0})
+        );
+        assert_eq!(snapshot["id"], id);
+        assert!(snapshot.get("turns").is_none());
     }
 
     #[test]

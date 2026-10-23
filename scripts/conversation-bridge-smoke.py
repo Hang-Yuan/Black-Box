@@ -60,6 +60,8 @@ listener.listen()
 ipc_calls = []
 runtime = {"type": "idle", "activeFlags": []}
 drop_ack = False
+snapshot_padding_bytes = int(os.environ.get("BLACKBOX_BRIDGE_SNAPSHOT_PADDING_BYTES", "0"))
+assert 0 <= snapshot_padding_bytes <= 128 * 1024 * 1024
 def recv_exact(connection, count):
     data = b""
     while len(data) < count:
@@ -78,7 +80,7 @@ def peer(connection):
             method = row.get("method")
             if row.get("type") == "broadcast":
                 if method == "thread-stream-following-changed" and row["params"]["following"]:
-                    write_frame(connection, {"type": "broadcast", "method": "thread-stream-state-changed", "version": 11, "sourceClientId": "fixture-owner", "params": {"conversationId": C, "change": {"type": "snapshot", "conversationState": {"id": C, "hostId": "local", "resumeState": "resumed", "cwd": str(WORK), "requests": [], "threadRuntimeStatus": dict(runtime)}}}})
+                    write_frame(connection, {"type": "broadcast", "method": "thread-stream-state-changed", "version": 11, "sourceClientId": "fixture-owner", "params": {"conversationId": C, "change": {"type": "snapshot", "conversationState": {"id": C, "hostId": "local", "resumeState": "resumed", "cwd": str(WORK), "turns": [{"content": "x" * snapshot_padding_bytes}], "requests": [], "threadRuntimeStatus": dict(runtime)}}}})
                 continue
             response = {"type": "response", "requestId": row["requestId"], "method": method, "resultType": "success"}
             if method == "initialize":
@@ -195,6 +197,7 @@ try:
     assert delivered(first["id"])["deliveryAction"] == "resumed"
     assert ipc_calls[-1]["method"] == "thread-follower-start-turn"
     report["checks"]["blackbox_to_idle_codex_starts"] = True
+    report["snapshotPaddingBytes"] = snapshot_padding_bytes
     reply_args = {"message_id": first["id"], "message": "Fixture linked result from Codex", "client_key": "return-" + group}
     returned = mcp("reply_message", reply_args)
     assert mcp("reply_message", reply_args)["id"] == returned["id"]
