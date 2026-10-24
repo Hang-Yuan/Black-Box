@@ -267,6 +267,8 @@ interface Props {
   basePath?: string;
   /** Current Markdown file, required for fragment-only links such as #heading. */
   sourcePath?: string;
+  /** Owns the preceding structured file-tool context for chat citations. */
+  contextMessageId?: string;
 }
 
 // Sanitize schema: GitHub defaults + className on all elements (needed for highlight.js)
@@ -369,7 +371,7 @@ class MarkdownErrorBoundary extends React.Component<
   }
 }
 
-export const MarkdownRenderer = memo(function MarkdownRenderer({ content, className, basePath, sourcePath }: Props) {
+export const MarkdownRenderer = memo(function MarkdownRenderer({ content, className, basePath, sourcePath, contextMessageId }: Props) {
   const t = useT();
   const workingDirectory = useSettingsStore((s) => s.workingDirectory);
   const resolveBase = basePath || workingDirectory || '';
@@ -454,6 +456,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({ content, classN
         return (
           <FileReferenceButton reference={localReference}
             candidates={candidatesFor(localReference)} rootHint={workingDirectory}
+            contextMessageId={contextMessageId}
             className="text-accent hover:underline inline-flex items-center gap-1 cursor-pointer"
           >
             <span className="text-[10px] leading-none" aria-hidden="true">
@@ -571,6 +574,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({ content, classN
         return (
           <FileReferenceButton reference={reference}
             candidates={candidatesFor(reference)} rootHint={workingDirectory}
+            contextMessageId={contextMessageId}
             className="inline-flex items-center gap-1 px-2 py-0.5 mx-0.5
               bg-bg-secondary border border-accent/50 rounded-full
               text-xs text-accent font-medium cursor-pointer
@@ -585,7 +589,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({ content, classN
       }
       return <code>{children}</code>;
     },
-  }), [t, resolveBase, sourcePath, candidatesFor, workingDirectory]);
+  }), [t, resolveBase, sourcePath, candidatesFor, workingDirectory, contextMessageId]);
 
   return (
     <div className={`prose prose-sm max-w-none

@@ -1,5 +1,44 @@
 import { ancestorResolutionBases, KNOWN_FILE_EXTENSIONS, parseFileReference,
   type ParsedFileReference } from '../stores/fileReveal';
+import type { ChatMessage } from '../stores/chatStore';
+
+/** Resolve a shortened citation from structured file-tool inputs preceding the
+ * citing message. No shell parsing, transcript changes, or filesystem access.
+ * Prefer the current turn; ambiguous paths and explicit absolute paths stay out
+ * of this recovery route. The native click resolver still checks existence. */
+export function conversationFileReferenceCandidates(
+  reference: ParsedFileReference, messages: ChatMessage[], messageId?: string,
+): ParsedFileReference[] {
+  if (!messageId || reference.kind !== 'file') return [];
+  const supplied = parseFileReference(reference.raw, { explicit: true });
+  if (!supplied || /^(?:[/~]|[A-Za-z]:)/.test(supplied.path)
+    || supplied.displayPath.replace(/\\/g, '/').split('/').includes('..')) return [];
+  const end = messages.findIndex((message) => message.id === messageId);
+  if (end < 0) return [];
+  let start = end;
+  while (start > 0) {
+    const prior = messages[start - 1];
+    if (prior.role === 'user' && prior.type === 'text') break;
+    start -= 1;
+  }
+  const collect = (from: number, to: number) => {
+    const paths = new Set<string>();
+    for (let index = from; index < to; index += 1) {
+      const message = messages[index];
+      if (message.type !== 'tool_use' || message.isPartial
+        || !/^(?:Read|Write|Edit|MultiEdit|NotebookEdit)$/.test(message.toolName || '')) continue;
+      const input = message.toolInput?.file_path || message.toolInput?.notebook_path;
+      if (typeof input !== 'string') continue;
+      const file = parseFileReference(input, { basePath: message.cwd, explicit: true });
+      if (file?.kind === 'file' && /^(?:\/|[A-Za-z]:\/)/.test(file.path)
+        && file.path.endsWith(`/${supplied.path}`)) paths.add(file.path);
+    }
+    return paths;
+  };
+  let paths = collect(start, end);
+  if (paths.size === 0) paths = collect(0, start);
+  return paths.size === 1 ? [{ ...reference, path: [...paths][0] }] : [];
+}
 
 /** These are display hints, never filesystem access. Targets are checked only
  * after a deliberate click; an unambiguous location is required. */

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { expandSameNameReferences, fileReferenceCandidates, fileReferenceContext } from '../file-reference-context';
+import { conversationFileReferenceCandidates, expandSameNameReferences, fileReferenceCandidates, fileReferenceContext } from '../file-reference-context';
+import type { ChatMessage } from '../../stores/chatStore';
 import { parseFileReference } from '../../stores/fileReveal';
 import { MarkdownRenderer } from '../../components/shared/MarkdownRenderer';
 
@@ -77,5 +78,68 @@ describe('chat file citations', () => {
     await expect(useFileStore.getState().openFileReference(`${folder}/${name}`, root)).rejects.toThrow('Permission denied');
     expect(native.searchFileTree).not.toHaveBeenCalled();
     expect(useFileStore.getState().selectedFile).toBeNull();
+  });
+
+  it('uses the written file identity for a shortened citation without scanning a large workspace', async () => {
+    const short = 'FDE_Methodology/FDE通用现场调研手册_10.24.md';
+    const path = `${root}/Workspace/Projects/FDE/${short}`;
+    const messages: ChatMessage[] = [
+      { id: 'user', role: 'user', type: 'text', content: 'Make a handbook', timestamp: 1 },
+      { id: 'write', role: 'assistant', type: 'tool_use', content: '', timestamp: 2,
+        toolName: 'Write', toolInput: { file_path: path } },
+      { id: 'reply', role: 'assistant', type: 'text', content: `\`${short}\``, timestamp: 3 },
+    ];
+    const ref = parseFileReference(`${short}#L12`, { basePath: root })!;
+    const known = conversationFileReferenceCandidates(ref, messages, 'reply');
+    expect(known).toEqual([{ ...ref, path }]);
+    native.resolveFileReference.mockImplementation(async (paths: string[]) => {
+      const index = paths.indexOf(path);
+      return index < 0 ? null : { path, candidate_index: index, is_dir: false };
+    });
+
+    const resolved = await useFileStore.getState().resolveFileReference(ref, root, [...known, ref], 'chat');
+    expect(resolved).toMatchObject({ path, line: 12 });
+    expect(native.searchFileTree).not.toHaveBeenCalled();
+    expect(native.readFileTree).not.toHaveBeenCalled();
+    // Merely rendering the chip must not read files or expose tool input as prose.
+    native.resolveFileReference.mockClear();
+    const html = renderToStaticMarkup(<MarkdownRenderer content={messages[2].content}
+      basePath={root} contextMessageId="reply" />);
+    expect(html).not.toContain('contextMessageId');
+    expect(native.resolveFileReference).not.toHaveBeenCalled();
+  });
+
+  it('prefers current-turn file identity and excludes future, ambiguous and absolute references', () => {
+    const tool = (id: string, path: string): ChatMessage => ({ id, role: 'assistant',
+      type: 'tool_use', content: '', timestamp: 1, toolName: 'Edit', toolInput: { file_path: path } });
+    const reply: ChatMessage = { id: 'reply', role: 'assistant', type: 'text', content: '', timestamp: 3 };
+    const user: ChatMessage = { id: 'user', role: 'user', type: 'text', content: '', timestamp: 2 };
+    const first = `${root}/A/Methodology/manual.md`;
+    const second = `${root}/B/Methodology/manual.md`;
+    const ref = parseFileReference('Methodology/manual.md', { basePath: root })!;
+    expect(conversationFileReferenceCandidates(ref, [tool('old', first), user, tool('new', second), reply], 'reply'))
+      .toEqual([{ ...ref, path: second }]);
+    expect(conversationFileReferenceCandidates(ref, [user, tool('one', first), tool('two', second), reply], 'reply'))
+      .toEqual([]);
+    expect(conversationFileReferenceCandidates(ref, [user, reply, tool('future', first)], 'reply')).toEqual([]);
+    expect(conversationFileReferenceCandidates(ref, [tool('one', first), reply], 'wrong-message')).toEqual([]);
+    const absolute = parseFileReference(`${root}/Methodology/manual.md`)!;
+    expect(conversationFileReferenceCandidates(absolute, [tool('one', first), reply], 'reply')).toEqual([]);
+    const traversal = parseFileReference('../Methodology/manual.md', { basePath: root })!;
+    expect(conversationFileReferenceCandidates(traversal, [tool('one', first), reply], 'reply')).toEqual([]);
+  });
+
+  it('reuses earlier unique structured file paths without parsing shell commands or prose', () => {
+    const path = `${root}/Project/Methodology/manual.md`;
+    const ref = parseFileReference('Methodology/manual.md', { basePath: root })!;
+    const messages: ChatMessage[] = [
+      { id: 'read', role: 'assistant', type: 'tool_use', content: '', timestamp: 1,
+        toolName: 'Read', cwd: `${root}/Project`, toolInput: { file_path: 'Methodology/manual.md' } },
+      { id: 'user', role: 'user', type: 'text', content: '', timestamp: 2 },
+      { id: 'reply', role: 'assistant', type: 'text', content: path, timestamp: 3 },
+    ];
+    expect(conversationFileReferenceCandidates(ref, messages, 'reply')).toEqual([{ ...ref, path }]);
+    messages[0] = { ...messages[0], toolName: 'Bash', toolInput: { command: `cat '${path}'` } };
+    expect(conversationFileReferenceCandidates(ref, messages, 'reply')).toEqual([]);
   });
 });

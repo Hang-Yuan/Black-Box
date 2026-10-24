@@ -171,4 +171,56 @@ describe('file tree bounded loading', () => {
       '/workspace/streams/08-l3-cells-draft/q-01-袁黎明问卷.xlsx',
     );
   });
+
+  it('recovers a shortened project path after its inferred parent directory is missing', async () => {
+    const name = 'FDE通用现场调研手册_10.24.md';
+    const path = `/workspace/Projects/FDE/FDE_Methodology/${name}`;
+    bridgeMock.readFileTree.mockResolvedValue([]);
+    bridgeMock.getFileSize.mockRejectedValue(new Error('No such file or directory'));
+    bridgeMock.searchFileTree.mockImplementation(async (root: string) => {
+      if (root === '/workspace/FDE_Methodology') {
+        throw new Error('Cannot open search directory: No such file or directory');
+      }
+      return {
+        matches: [{ name, path, is_dir: false, relative_dir: 'Projects/FDE/FDE_Methodology' }],
+        truncated: false,
+      };
+    });
+
+    const resolved = await useFileStore.getState().resolveFileReference(
+      `FDE_Methodology/${name}`, '/workspace',
+    );
+
+    expect(resolved?.path).toBe(path);
+    expect(bridgeMock.searchFileTree).toHaveBeenNthCalledWith(
+      1, '/workspace/FDE_Methodology', name, true, 500,
+    );
+    expect(bridgeMock.searchFileTree).toHaveBeenNthCalledWith(
+      2, '/workspace', name, true, 500,
+    );
+  });
+
+  it.each(['ambiguous', 'truncated'] as const)(
+    'does not guess a target from a %s recovery search after a missing parent',
+    async (mode) => {
+      const name = 'handbook.md';
+      bridgeMock.readFileTree.mockResolvedValue([]);
+      bridgeMock.getFileSize.mockRejectedValue(new Error('No such file or directory'));
+      bridgeMock.searchFileTree.mockImplementation(async (root: string) => {
+        if (root === '/workspace/Methodology') throw new Error('Directory does not exist');
+        return {
+          matches: (mode === 'ambiguous' ? ['A', 'B'] : ['A']).map((project) => ({
+            name, path: `/workspace/${project}/Methodology/${name}`, is_dir: false,
+            relative_dir: `${project}/Methodology`,
+          })),
+          truncated: mode === 'truncated',
+        };
+      });
+
+      expect(await useFileStore.getState().resolveFileReference(
+        `Methodology/${name}`, '/workspace',
+      )).toBeNull();
+      expect(bridgeMock.searchFileTree).toHaveBeenCalledTimes(2);
+    },
+  );
 });

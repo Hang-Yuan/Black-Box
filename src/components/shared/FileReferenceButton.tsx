@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import { useFileStore } from '../../stores/fileStore';
 import type { ParsedFileReference } from '../../stores/fileReveal';
 import { useSessionStore } from '../../stores/sessionStore';
+import { useChatStore } from '../../stores/chatStore';
+import { conversationFileReferenceCandidates } from '../../lib/file-reference-context';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { bridge } from '../../lib/tauri-bridge';
 import { useT } from '../../lib/i18n';
@@ -13,11 +15,12 @@ interface Props extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'onClick' 
   reference: ParsedFileReference;
   candidates?: ParsedFileReference[];
   rootHint?: string;
+  contextMessageId?: string;
   onOpen?: (resolved: ParsedFileReference) => void | Promise<void>;
 }
 
 /** Shared by local Markdown citations and attachment cards. No reads on mount. */
-export function FileReferenceButton({ reference, candidates, rootHint, onOpen, children, ...props }: Props) {
+export function FileReferenceButton({ reference, candidates, rootHint, contextMessageId, onOpen, children, ...props }: Props) {
   const t = useT();
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -52,8 +55,11 @@ export function FileReferenceButton({ reference, candidates, rootHint, onOpen, c
     try {
       const root = rootHint || useSettingsStore.getState().workingDirectory || useFileStore.getState().rootPath;
       const tabId = useSessionStore.getState().selectedSessionId || undefined;
+      const messages = tabId ? useChatStore.getState().getTab(tabId)?.messages || [] : [];
+      const knownCandidates = conversationFileReferenceCandidates(reference, messages, contextMessageId);
+      const clickCandidates = [...knownCandidates, ...(candidates?.length ? candidates : [reference])];
       const resolve = async () => {
-        const target = await useFileStore.getState().resolveFileReference(reference, root, candidates,
+        const target = await useFileStore.getState().resolveFileReference(reference, root, clickCandidates,
           tabId);
         if (!target) throw new Error(t('files.referenceNotFound').replace('{path}', reference.displayPath));
         return target;

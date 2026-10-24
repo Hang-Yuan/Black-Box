@@ -497,6 +497,7 @@ function AssistantMsg({ message, isFirstInGroup = true, basePath }: Props) {
         <MarkdownRenderer
           content={sanitizeAssistantTextForDisplay(message.content)}
           basePath={message.cwd || basePath}
+          contextMessageId={message.id}
         />
       </div>
       {/* Right gutter mirrors the avatar so assistant text aligns with the user bubble's right edge */}

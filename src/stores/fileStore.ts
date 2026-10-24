@@ -752,6 +752,7 @@ export const useFileStore = create<FileState>()((set, get) => ({
     // tree. Archive/test residue ranks below a unique active path.
     if (!targetNode) {
       let deepSearchFailed = false;
+      let completedSearch = false;
       try {
         const basename = normalizeFileReferencePath(target).split('/').pop() || '';
         const recoveryReference = parsed.displayPath.includes('/') || parsed.displayPath.includes('\\')
@@ -762,7 +763,16 @@ export const useFileStore = create<FileState>()((set, get) => ({
           : [];
         if (rootPath && !searchRoots.includes(rootPath)) searchRoots.push(rootPath);
         for (const searchRoot of searchRoots) {
-          const response = await bridge.searchFileTree(searchRoot, basename, true, 500);
+          let response;
+          try {
+            response = await bridge.searchFileTree(searchRoot, basename, true, 500);
+            completedSearch = true;
+          } catch {
+            // A shortened/moved path often starts at a directory that does not
+            // exist. Continue to the remaining ancestors and workspace root.
+            deepSearchFailed = true;
+            continue;
+          }
           const exactMatch = response.matches.find((match) => (
             normalizeFileReferencePath(match.path) === normalizeFileReferencePath(target)
             && match.is_dir === (parsed.kind === 'folder')
@@ -786,7 +796,7 @@ export const useFileStore = create<FileState>()((set, get) => ({
 
       // Offline/backend failure fallback: the visible tree is safe only when
       // it contains exactly one basename match.
-      if (!targetNode && deepSearchFailed) {
+      if (!targetNode && deepSearchFailed && !completedSearch) {
         const recovered = findUniqueNodeByBasename(get().tree, target);
         if (recovered) {
           target = recovered.path;
