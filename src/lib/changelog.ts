@@ -19,6 +19,21 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.97', date: '2026-10-24',
+    highlights: {
+      zh: [
+        '修复向 Codex 长会话发送消息时因状态包过大而一直等待投递的问题',
+        '大会话仍支持空闲启动、运行中引导、关联回信和重复请求去重',
+        '待投递卡片显示连接离线、待处理交互和版本不兼容等具体状态',
+      ],
+      en: [
+        'Fix messages remaining queued when a large Codex conversation exceeds the former state-frame limit',
+        'Large conversations retain idle starts, active steering, linked replies and request deduplication',
+        'Pending delivery cards explain offline connections, pending interactions and incompatible versions',
+      ],
+    },
+  },
+  {
     version: '0.14.96', date: '2026-10-23',
     highlights: {
       zh: [
