@@ -19,6 +19,21 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.98', date: '2026-10-27',
+    highlights: {
+      zh: [
+        '向未加载的 Codex 会话发送消息时，自动交接原生队列并后台恢复目标会话',
+        '后台回执以目标实际接收为准，断线和重启后继续核对，避免重复发送',
+        '文件链接结合当前回复之前的文件工具路径解析，修复相对路径找不到文件的问题',
+      ],
+      en: [
+        'Deliver to unloaded Codex conversations through the native persistent queue and background wake route',
+        'Confirm delivery against native acceptance and reconcile across disconnects and restarts without replaying input',
+        'Resolve relative file links using preceding file-tool paths in the same reply',
+      ],
+    },
+  },
+  {
     version: '0.14.97', date: '2026-10-24',
     highlights: {
       zh: [
