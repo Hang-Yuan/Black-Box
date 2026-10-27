@@ -19,6 +19,19 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.99', date: '2026-10-27',
+    highlights: {
+      zh: [
+        '旧 Codex 会话的历史索引滞后时，根据原生队列回合和完整输入确认送达',
+        '修复消息已收到却仍显示待核实、关联回信被阻塞的问题',
+      ],
+      en: [
+        'Confirm queued delivery from the exact native turn and input when an older Codex history index lags',
+        'Fix accepted messages remaining uncertain and blocking linked replies',
+      ],
+    },
+  },
+  {
     version: '0.14.98', date: '2026-10-27',
     highlights: {
       zh: [

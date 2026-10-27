@@ -93,7 +93,7 @@ pub(crate) fn home() -> Result<PathBuf, String> {
         .ok_or_else(|| "Cannot locate Codex home".into())
 }
 
-fn database(root: &Path) -> Result<Connection, String> {
+pub(crate) fn database(root: &Path) -> Result<Connection, String> {
     // The schema is intentionally explicit. Do not silently read a stale
     // version after a desktop update has created a new authority database.
     let mut paths: Vec<_> = std::fs::read_dir(root)

@@ -248,6 +248,130 @@ enum NativeReceipt {
     Missing,
 }
 
+/// Older resumed/forked conversations can retain a stale SQLite projection.
+/// Confirm their input against the exact native rollout instead of replaying it.
+/// A receipt mentioned in prose is insufficient: require the bound session,
+/// a queue-triggered native turn, and the entire originally submitted input.
+fn accepted_in_rollout(
+    root: &Path,
+    message: &ConversationMessage,
+) -> Result<Option<String>, String> {
+    use std::collections::HashSet;
+    use std::io::{BufRead, Read, Seek, SeekFrom};
+    const TAIL_LIMIT: u64 = 16 * 1024 * 1024;
+    if !root.join("state_5.sqlite").is_file() {
+        return Ok(None);
+    }
+    let thread = crate::codex_bridge::thread_id(&message.target_id)?;
+    let catalog = crate::codex_bridge::database(root)?;
+    let path: Option<String> = catalog
+        .query_row(
+            "SELECT rollout_path FROM threads WHERE id=?1 AND archived=0
+         AND agent_path IS NULL AND source NOT LIKE '%subagent%'",
+            [thread],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(path) = path else { return Ok(None) };
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let path = PathBuf::from(path)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if !path.starts_with(root.join("sessions")) && !path.starts_with(root.join("archived_sessions"))
+    {
+        return Err("Codex receipt rollout is outside the transcript directory".into());
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut header = String::new();
+    std::io::BufReader::new((&mut file).take(64 * 1024))
+        .read_line(&mut header)
+        .map_err(|e| e.to_string())?;
+    let header: Value =
+        serde_json::from_str(&header).map_err(|_| "Invalid Codex receipt rollout header")?;
+    if header["type"] != "session_meta" || header["payload"]["id"] != thread {
+        return Err("Codex receipt rollout session mismatch".into());
+    }
+    let start = file
+        .metadata()
+        .map_err(|e| e.to_string())?
+        .len()
+        .saturating_sub(TAIL_LIMIT);
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_LIMIT)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let expected = crate::codex_bridge::peer_input(message);
+    let expected = expected[0]["text"]
+        .as_str()
+        .ok_or("Missing Codex peer input")?;
+    let mut queued_turns = HashSet::new();
+    for (index, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+        // A truncated first/last record cannot establish receipt identity.
+        if (start > 0 && index == 0) || line.last() != Some(&b'\n') {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(line) else {
+            continue;
+        };
+        if !text.contains("\"task_started\"") && !text.contains(&message.id) {
+            continue;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let Some(timestamp) = row["timestamp"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        else {
+            continue;
+        };
+        if timestamp.timestamp_millis() < message.created_at {
+            continue;
+        }
+        let payload = &row["payload"];
+        if row["type"] == "event_msg"
+            && payload["type"] == "task_started"
+            && payload["turn_attribution"]["turn_trigger"] == "queue"
+        {
+            if let Some(turn) = payload["turn_id"]
+                .as_str()
+                .filter(|s| uuid::Uuid::parse_str(s).is_ok())
+            {
+                if payload["turn_attribution"]["turn_id"] == turn {
+                    queued_turns.insert(turn.to_owned());
+                }
+            }
+            continue;
+        }
+        if row["type"] != "response_item"
+            || payload["type"] != "message"
+            || payload["role"] != "user"
+        {
+            continue;
+        }
+        let Some(turn) = payload["internal_chat_message_metadata_passthrough"]["turn_id"].as_str()
+        else {
+            continue;
+        };
+        if !queued_turns.contains(turn) {
+            continue;
+        }
+        let Some(content) = payload["content"].as_array() else {
+            continue;
+        };
+        if content.len() == 1
+            && content[0]["type"] == "input_text"
+            && content[0]["text"] == expected
+        {
+            return Ok(Some(turn.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
 fn observe(root: &Path, message: &ConversationMessage) -> Result<NativeReceipt, String> {
     let thread = crate::codex_bridge::thread_id(&message.target_id)?;
     let history = native_db(root, "thread_history")?;
@@ -278,7 +402,10 @@ fn observe(root: &Path, message: &ConversationMessage) -> Result<NativeReceipt, 
         return Ok(NativeReceipt::Pending(id));
     }
     // The desktop can move a queue entry into history between the two reads.
-    Ok(accepted()?
+    if let Some(turn) = accepted()? {
+        return Ok(NativeReceipt::Accepted(turn));
+    }
+    Ok(accepted_in_rollout(root, message)?
         .map(NativeReceipt::Accepted)
         .unwrap_or(NativeReceipt::Missing))
 }
@@ -573,6 +700,165 @@ mod tests {
         conversation_messages::receipt_at(db, SOURCE, &message.id)
             .unwrap()
             .message
+    }
+
+    fn native_rollout(root: &Path, message: &ConversationMessage) -> (PathBuf, Vec<Value>) {
+        let path = root.join("sessions/receipt.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let catalog = Connection::open(root.join("state_5.sqlite")).unwrap();
+        catalog.execute_batch("CREATE TABLE threads(id TEXT, rollout_path TEXT, archived INTEGER, agent_path TEXT, source TEXT)").unwrap();
+        catalog
+            .execute(
+                "INSERT INTO threads VALUES (?1,?2,0,NULL,'desktop')",
+                params![THREAD, path.to_str().unwrap()],
+            )
+            .unwrap();
+        let turn = "40000000-0000-4000-8000-000000000004";
+        let timestamp = chrono::DateTime::from_timestamp_millis(message.created_at + 1000)
+            .unwrap()
+            .to_rfc3339();
+        let rows = vec![
+            json!({"type":"session_meta","payload":{"id":THREAD}}),
+            json!({"timestamp":timestamp,"type":"event_msg","payload":{"type":"task_started","turn_id":turn,"turn_attribution":{"turn_id":turn,"turn_trigger":"queue"}}}),
+            json!({"timestamp":timestamp,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":crate::codex_bridge::peer_input(message)[0]["text"]}],"internal_chat_message_metadata_passthrough":{"turn_id":turn}}}),
+        ];
+        (path, rows)
+    }
+
+    fn write_rollout(path: &Path, rows: &[Value]) {
+        let text = rows
+            .iter()
+            .map(|r| r.to_string() + "\n")
+            .collect::<String>();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn stale_native_projection_reconciles_exact_queued_rollout_input_without_replay() {
+        let (dir, mut db, message) = fixture();
+        assert!(begin(&mut db, &message.id).unwrap());
+        let (path, rows) = native_rollout(dir.path(), &message);
+        write_rollout(&path, &rows);
+        assert!(!reconcile_at(&db, dir.path(), &message).unwrap());
+        assert_eq!(status(&db, &message).status, "delivered");
+        assert!(!begin(&mut db, &message.id).unwrap());
+        assert_eq!(
+            db.query_row(
+                "SELECT accepted_turn_id FROM codex_queue_handoffs",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "40000000-0000-4000-8000-000000000004"
+        );
+        // Receiving the original task now permits its scoped reply.
+        assert!(conversation_messages::enqueue_reply_at(
+            &mut db,
+            &message.target_id,
+            &message.id,
+            "Scoped result",
+            "reply-once"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn rollout_receipt_rejects_mentions_wrong_identity_nonqueue_turns_and_partial_records() {
+        for case in [
+            "header",
+            "assistant",
+            "mention",
+            "extra-content",
+            "wrong-turn",
+            "nonqueue",
+            "stale",
+            "partial",
+            "no-turn",
+        ] {
+            let (dir, _db, message) = fixture();
+            let (path, mut rows) = native_rollout(dir.path(), &message);
+            match case {
+                "header" => rows[0]["payload"]["id"] = json!(SOURCE),
+                "assistant" => rows[2]["payload"]["role"] = json!("assistant"),
+                "mention" => {
+                    rows[2]["payload"]["content"][0]["text"] = json!(format!(
+                        "Quoted input: {}",
+                        crate::codex_bridge::peer_input(&message)[0]["text"]
+                            .as_str()
+                            .unwrap()
+                    ))
+                }
+                "extra-content" => rows[2]["payload"]["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"input_text","text":"quoted context"})),
+                "wrong-turn" => {
+                    rows[2]["payload"]["internal_chat_message_metadata_passthrough"]["turn_id"] =
+                        json!(SOURCE)
+                }
+                "nonqueue" => {
+                    rows[1]["payload"]["turn_attribution"]["turn_trigger"] = json!("user")
+                }
+                "stale" => rows[2]["timestamp"] = json!("2000-01-01T00:00:00Z"),
+                "no-turn" => {
+                    rows.remove(1);
+                }
+                _ => {}
+            }
+            write_rollout(&path, &rows);
+            if case == "partial" {
+                let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+            }
+            assert!(
+                !matches!(
+                    observe(dir.path(), &message),
+                    Ok(NativeReceipt::Accepted(_))
+                ),
+                "{case}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_rollout_cannot_follow_a_catalog_path_outside_native_sessions() {
+        let (dir, _db, message) = fixture();
+        let (path, rows) = native_rollout(dir.path(), &message);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let external = elsewhere.path().join("external.jsonl");
+        write_rollout(&external, &rows);
+        std::os::unix::fs::symlink(external, &path).unwrap();
+        assert!(observe(dir.path(), &message)
+            .unwrap_err()
+            .contains("outside the transcript"));
+    }
+
+    #[test]
+    #[ignore = "explicit read-only production acceptance probe; no messages or model calls"]
+    fn live_native_rollout_receipt_read_only() {
+        let root = PathBuf::from(std::env::var("BLACKBOX_READONLY_CODEX_HOME").unwrap());
+        let path = PathBuf::from(std::env::var("BLACKBOX_READONLY_RECEIPT_DB").unwrap());
+        let id = std::env::var("BLACKBOX_READONLY_RECEIPT_ID").unwrap();
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let source: String = db
+            .query_row(
+                "SELECT source_id FROM peer_messages WHERE id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let message = conversation_messages::receipt_at(&db, &source, &id)
+            .unwrap()
+            .message;
+        let observed = observe(&root, &message).unwrap();
+        let NativeReceipt::Accepted(turn) = observed else {
+            panic!("No exact native acceptance")
+        };
+        println!(
+            "receipt={} nativeTurn={} acceptanceVerified=true readonly=true",
+            id, turn
+        );
     }
 
     #[test]
