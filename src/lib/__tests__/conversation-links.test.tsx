@@ -31,7 +31,7 @@ describe('compact linked conversations', () => {
     expect(html).not.toContain('已投递');
   });
   it.each([
-    ['Codex conversation needs to be loaded', '等待打开目标会话'],
+    ['Codex conversation needs to be loaded', '正在恢复目标会话'],
     ['Codex is waiting for an interaction', '等待对方接收'],
     ['Codex is busy or waiting for approval', '等待对方接收'],
     ['Codex desktop is not available', '等待连接 Codex'],
@@ -40,6 +40,17 @@ describe('compact linked conversations', () => {
   ])('explains pending Codex state: %s', (detail, label) => {
     const external: ConversationMessage = { ...message, status: 'queued', targetId: 'codex:fixture', detail };
     expect(conversationLinkState(external, undefined, undefined, true).label).toBe(label);
+    expect(conversationLinkState({ ...external, status: 'delivered' }, undefined, undefined, true).label).toBe('已投递，等待回复');
+  });
+  it('keeps a native queued input pending until the target accepts the exact receipt', () => {
+    const external: ConversationMessage = { ...message, status: 'dispatching', targetId: 'codex:fixture',
+      detail: 'Codex background delivery: waiting for native acceptance' };
+    expect(conversationLinkState(external, undefined, undefined, true)).toEqual({
+      label: '正在后台投递', preview: '消息已交给 Codex，正在等待目标会话确认接收',
+    });
+    expect(conversationMessageStatus(external, false)).toBe('Delivering in background');
+    expect(conversationMessageStatus({ ...external, detail: 'Codex background wake pending: timeout' }, true)).toBe('后台唤醒待重试');
+    expect(conversationLinkState({ ...external, status: 'uncertain' }, undefined, undefined, true).label).toBe('投递结果待核实');
     expect(conversationLinkState({ ...external, status: 'delivered' }, undefined, undefined, true).label).toBe('已投递，等待回复');
   });
   it('keeps a Codex card clickable and binds its returned result to the receipt', () => {

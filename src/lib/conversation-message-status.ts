@@ -2,13 +2,20 @@ import type { ConversationMessage } from './tauri-bridge';
 
 /** Explain pending transport blockers without presenting them as task progress. */
 export function conversationDeliveryWait(message: ConversationMessage, zh: boolean): { label: string; preview: string } | null {
-  if (message.status !== 'queued' || !message.targetId.startsWith('codex:') || !message.detail) return null;
+  if (!['queued', 'dispatching'].includes(message.status) || !message.targetId.startsWith('codex:') || !message.detail) return null;
   const detail = message.detail;
   const result = (cn: string, en: string, cnDetail: string, enDetail: string) => ({
     label: zh ? cn : en, preview: zh ? cnDetail : enDetail,
   });
-  if (detail.includes('needs to be loaded')) return result('等待打开目标会话', 'Waiting for conversation to open',
-    '请在 Codex 打开此对话，消息会自动继续投递', 'Open this conversation in Codex to continue delivery');
+  if (detail.includes('preparing native handoff')) return result('正在后台投递', 'Delivering in background',
+    '正在保存消息并恢复目标会话', 'Saving the message and resuming the target conversation');
+  if (detail.startsWith('Codex background delivery:')) return result('正在后台投递', 'Delivering in background',
+    '消息已交给 Codex，正在等待目标会话确认接收', 'Codex has the queued input; waiting for the target conversation to accept it');
+  if (detail.startsWith('Codex background wake pending:')) return result('后台唤醒待重试', 'Background wake retrying',
+    '消息已保留，将自动重试唤醒目标会话', 'The message is retained; waking the target conversation will retry automatically');
+  if (message.status !== 'queued') return null;
+  if (detail.includes('needs to be loaded') || detail.includes('needs background resume')) return result('正在恢复目标会话', 'Resuming target conversation',
+    '会话恢复后自动继续投递', 'Delivery continues automatically after the conversation resumes');
   if (detail.includes('waiting for an interaction') || detail.includes('busy or waiting for approval')) return result(
     '等待对方接收', 'Waiting for the recipient', '目标会话忙碌或待处理，消息仍未投递', 'The recipient is busy or needs attention; the message is not delivered');
   if (detail.includes('desktop is not available')) return result('等待连接 Codex', 'Waiting for Codex',

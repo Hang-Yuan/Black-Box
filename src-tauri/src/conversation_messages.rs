@@ -53,6 +53,9 @@ pub(crate) fn open_at(path: &Path) -> Result<Connection, String> {
            created_at INTEGER NOT NULL, detail TEXT,
            UNIQUE(source_id, client_key));
          CREATE INDEX IF NOT EXISTS peer_pending ON peer_messages(status, created_at);
+         CREATE TABLE IF NOT EXISTS codex_queue_handoffs (
+           message_id TEXT PRIMARY KEY, queue_id TEXT, accepted_turn_id TEXT,
+           last_wake_at INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE IF NOT EXISTS peer_permissions (
            source_id TEXT NOT NULL, target_id TEXT NOT NULL,
            PRIMARY KEY(source_id, target_id));
@@ -274,6 +277,7 @@ pub(crate) fn list_at(db: &Connection) -> Result<Vec<ConversationMessage>, Strin
         .prepare(
             "SELECT id,source_id,target_id,text,status,created_at,detail,delivery_mode,delivery_action,in_reply_to FROM peer_messages
          WHERE status IN ('queued','dispatching')
+            OR (status='uncertain' AND id IN (SELECT message_id FROM codex_queue_handoffs))
             OR id IN (SELECT id FROM peer_messages ORDER BY created_at DESC,rowid DESC LIMIT 200)
          ORDER BY created_at DESC, rowid DESC",
         )
@@ -428,14 +432,18 @@ fn settle_at(
 }
 
 pub(crate) fn recover_interrupted() -> Result<(), String> {
-    open()?
-        .execute(
-            "UPDATE peer_messages SET status='uncertain',
+    recover_interrupted_at(&open()?)
+}
+
+pub(crate) fn recover_interrupted_at(db: &Connection) -> Result<(), String> {
+    db.execute(
+        "UPDATE peer_messages SET status='uncertain',
          detail='Application closed during delivery; check the target transcript before resending.'
-         WHERE status='dispatching'",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
+         WHERE status='dispatching'
+           AND id NOT IN (SELECT message_id FROM codex_queue_handoffs)",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 

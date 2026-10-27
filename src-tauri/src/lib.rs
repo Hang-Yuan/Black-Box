@@ -5,6 +5,7 @@ mod auxiliary_model_hook;
 mod cli_resumable_update;
 mod client_runtime;
 mod codex_bridge;
+mod codex_queue;
 mod commands;
 mod compaction_hook;
 mod computer_use;
