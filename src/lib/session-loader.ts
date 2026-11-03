@@ -18,7 +18,7 @@ import { unwrapInterruptedContinuationPrompt } from './interrupted-continuation'
 import { parseUserMessageContent } from './user-message-content';
 import { deriveNativeGoalState, type NativeGoalState } from './native-goal';
 import { preferMessageCwd } from './message-cwd';
-import { assistantMessageSemantics, mergeMessageSemantics, responseContextForEvent, type ResponseContext } from './message-semantics';
+import { assistantMessageSemantics, assistantTextMessageId, assistantTextRecordUuid, logicalAssistantMessageId, mergeMessageSemantics, responseContextForEvent, sameAssistantTextRecord, type ResponseContext } from './message-semantics';
 
 export interface AgentData {
   id: string;
@@ -371,9 +371,7 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
         const forwardedAgentId = forwardedSubagentEvent
           ? resolveLoadedAgentId(msg.parent_tool_use_id)
           : undefined;
-        const logicalMessageId = typeof msg.message?.id === 'string' && msg.message.id.trim()
-          ? msg.message.id.trim()
-          : msg.uuid;
+        const logicalMessageId = logicalAssistantMessageId(msg);
         if (logicalMessageId && !messageContexts.has(logicalMessageId) && !forwardedSubagentEvent) {
           messageContexts.set(logicalMessageId, responseContext);
         }
@@ -394,23 +392,24 @@ export function parseSessionMessages(rawMessages: any[]): LoadedSession {
             }
             const displayText = sanitizeAssistantTextForDisplay(block.text);
             if (!displayText.trim() || isSystemText(displayText)) continue;
-            const textId = logicalMessageId
-              ? `${logicalMessageId}_text_${blockIdx}`
-              : generateMessageId();
+            const textId = assistantTextMessageId(msg, blockIdx) ?? generateMessageId();
             const textMessage: ChatMessage = {
               id: textId,
               role: 'assistant',
               type: 'text',
               content: displayText,
+              assistantRecordUuid: assistantTextRecordUuid(msg),
               ...assistantMessageSemantics(msg, ownedContext),
               timestamp: normalizeSessionTimestamp(msg.timestamp),
               cwd: typeof msg.cwd === 'string' && msg.cwd.trim() ? msg.cwd : undefined,
             };
-            const existingTextIndex = messages.findIndex((message) => message.id === textId);
+            const existingTextIndex = messages.findIndex((message) => message.id === textId
+              || sameAssistantTextRecord(message, textMessage));
             if (existingTextIndex >= 0) {
               const existing = messages[existingTextIndex];
               messages[existingTextIndex] = {
                 ...textMessage,
+                id: existing.id,
                 cwd: preferMessageCwd(existing.cwd, textMessage.cwd),
                 content: existing.isFinalResponse && existing.content.startsWith(textMessage.content)
                   ? existing.content : textMessage.content,

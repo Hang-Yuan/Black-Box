@@ -9,7 +9,7 @@ import type { PermissionUpdate } from '../lib/permission-suggestions';
 import type { NativeGoalState } from '../lib/native-goal';
 import { preferMessageCwd } from '../lib/message-cwd';
 import { pendingMessageFiles, pendingMessagePresentation } from '../lib/user-message-content';
-import { mergeMessageSemantics, type MessagePresentation, type ResponseContext } from '../lib/message-semantics';
+import { mergeMessageSemantics, sameAssistantTextRecord, type MessagePresentation, type ResponseContext } from '../lib/message-semantics';
 
 // --- Types ---
 
@@ -78,6 +78,8 @@ export interface ChatMessage {
   presentation?: MessagePresentation;
   nativeStopReason?: string;
   responseContext?: ResponseContext;
+  /** Native wrapper identity shared by SDK output and durable JSONL text. */
+  assistantRecordUuid?: string;
   timestamp: number;
   /** Working directory that was authoritative when this message was emitted.
    *  Relative file references must resolve against this snapshot after reload. */
@@ -642,11 +644,13 @@ export const useChatStore = create<ChatState>()((set, get) => ({
         // De-duplicate: if a message with the same ID already exists, update it
         // instead of appending a duplicate. This happens when the CLI re-sends
         // a complete assistant message that was previously delivered partially.
-        const existingIdx = tab.messages.findIndex((m) => m.id === displayMessage.id);
+        const existingIdx = tab.messages.findIndex((m) => m.id === displayMessage.id
+          || sameAssistantTextRecord(m, displayMessage));
         const messages = existingIdx !== -1
           ? tab.messages.map((m, i) => i === existingIdx ? {
             ...m,
             ...displayMessage,
+            id: m.id,
             cwd: preferMessageCwd(m.cwd, displayMessage.cwd),
             ...mergeMessageSemantics(m, displayMessage),
           } : m)

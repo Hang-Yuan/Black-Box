@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { parseSessionMessages } from '../session-loader';
-import { assistantMessageSemantics, responseContextForEvent, type ResponseContext } from '../message-semantics';
+import { assistantMessageSemantics, findResultTextMessage, responseContextForEvent, type ResponseContext } from '../message-semantics';
 import { buildConversationDisplayItems, isFirstVisibleAssistantTextInTurn } from '../conversation-presentation';
 import { hasLeadResponseAfterLatestUser, sameTranscriptMessage } from '../live-transcript';
 import { recordSessionStderr } from '../runtime-diagnostics';
@@ -70,6 +70,21 @@ describe('native response provenance', () => {
     for (const event of ['FAILED: missing receipt', 'HOLDER_EXITED', 'LOCK_RELEASED', 'COMPLETED']) {
       const context = responseContextForEvent(notification(event, event));
       expect(assistantMessageSemantics(assistant('result', event), context).isFinalResponse).toBe(true);
+    }
+  });
+
+  it('matches input UUID aliases without merging different prompts or notification tasks', () => {
+    for (const kind of ['human', 'task-notification', 'monitor-progress'] as const) {
+      const durable: ResponseContext = { kind, triggerId: 'prompt-1', inputUuid: 'input-1',
+        ...(kind === 'human' ? {} : { taskId: 'task-1' }) };
+      const message = bubble('answer', 'Same words', { responseContext: durable });
+      expect(findResultTextMessage([message], 'Same words', { ...durable, triggerId: 'input-1', inputUuid: undefined }))
+        .toBe(message);
+      expect(findResultTextMessage([message], 'Same words', { ...durable, triggerId: 'prompt-2', inputUuid: 'input-2' }))
+        .toBeUndefined();
+      expect(findResultTextMessage([message], 'Same words', { ...durable, taskId: 'task-2' }))
+        .toBeUndefined();
+      expect(findResultTextMessage([message], 'Different words', durable)).toBeUndefined();
     }
   });
 });

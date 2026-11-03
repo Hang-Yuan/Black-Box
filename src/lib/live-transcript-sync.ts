@@ -80,6 +80,7 @@ export async function reconcileDurableSessionTranscript(
         presentation: message.presentation,
         nativeStopReason: message.nativeStopReason,
         responseContext: message.responseContext,
+        assistantRecordUuid: message.assistantRecordUuid,
         resolved: message.resolved,
         interactionState: message.interactionState,
         interactionError: message.interactionError,

@@ -5,10 +5,55 @@ import { isForwardedSubagentEvent, messageTextContent } from './agent-lifecycle'
 export interface ResponseContext {
   kind: 'human' | 'task-notification' | 'monitor-progress';
   triggerId?: string;
+  /** JSONL promptId and the SDK's replayed user UUID can name the same input. */
+  inputUuid?: string;
   taskId?: string;
 }
 
 export type MessagePresentation = 'progress' | 'answer' | 'diagnostic';
+
+export function logicalAssistantMessageId(event: any): string | undefined {
+  const id = typeof event?.message?.id === 'string' ? event.message.id.trim() : '';
+  if (id) return id;
+  return typeof event?.uuid === 'string' && event.uuid.trim() ? event.uuid : undefined;
+}
+
+/** Native JSONL may store one API block per wrapper. Its array index is then
+ * zero, but apiBlockIndex still identifies the slot in the full SDK message. */
+export function assistantTextMessageId(event: any, blockIndex: number): string | undefined {
+  const id = logicalAssistantMessageId(event);
+  if (!id) return undefined;
+  const offset = Number.isInteger(event?.apiBlockIndex) && event.apiBlockIndex >= 0
+    ? event.apiBlockIndex : 0;
+  return `${id}_text_${offset + blockIndex}`;
+}
+
+/** SDK serialization can omit apiBlockIndex while retaining the JSONL UUID.
+ * A wrapper with multiple text blocks cannot give that UUID to a single row. */
+export function assistantTextRecordUuid(event: any): string | undefined {
+  return typeof event?.uuid === 'string' && event.uuid.trim()
+    && Array.isArray(event.message?.content)
+    && event.message.content.filter((block: any) => block?.type === 'text').length === 1
+    ? event.uuid : undefined;
+}
+
+export function sameAssistantTextRecord(
+  left: Pick<ChatMessage, 'role' | 'type' | 'assistantRecordUuid'>,
+  right: Pick<ChatMessage, 'role' | 'type' | 'assistantRecordUuid'>,
+): boolean {
+  return left.role === 'assistant' && right.role === 'assistant'
+    && left.type === 'text' && right.type === 'text'
+    && Boolean(left.assistantRecordUuid)
+    && left.assistantRecordUuid === right.assistantRecordUuid;
+}
+
+function sameResponseInput(left?: ResponseContext, right?: ResponseContext): boolean {
+  if (left?.kind !== right?.kind || left?.taskId !== right?.taskId) return false;
+  const leftIds = [left?.triggerId, left?.inputUuid].filter(Boolean);
+  const rightIds = [right?.triggerId, right?.inputUuid].filter(Boolean);
+  return (leftIds.length === 0 && rightIds.length === 0)
+    || leftIds.some((id) => rightIds.includes(id));
+}
 
 /** Only consumed root inputs change the context. Passive task_progress events,
  * queued inputs and child/tool results must not relabel an in-flight answer. */
@@ -27,6 +72,8 @@ export function responseContextForEvent(
   const systemNotification = event.turnOrigin === 'task_notification'
     || event.origin?.kind === 'task-notification';
   const triggerId = event.promptId || event.prompt_id || event.uuid;
+  const inputUuid = typeof event.uuid === 'string' && event.uuid !== triggerId
+    ? event.uuid : undefined;
   if (notification || systemNotification) {
     const taskId = /<task-id>\s*([^<]+)<\/task-id>/i.exec(text)?.[1]?.trim();
     const monitor = /<summary>\s*Monitor event:/i.test(text);
@@ -34,13 +81,14 @@ export function responseContextForEvent(
     return {
       kind: monitor && progress ? 'monitor-progress' : 'task-notification',
       ...(triggerId ? { triggerId } : {}),
+      ...(inputUuid ? { inputUuid } : {}),
       ...(taskId ? { taskId } : {}),
     };
   }
   // Hidden continuation/control records do not start a human reply.
   if (!text || text.startsWith('<') || event.isMeta || event.isCompactSummary
     || event.promptSource === 'system') return current;
-  return { kind: 'human', ...(triggerId ? { triggerId } : {}) };
+  return { kind: 'human', ...(triggerId ? { triggerId } : {}), ...(inputUuid ? { inputUuid } : {}) };
 }
 
 export function assistantMessageSemantics(event: any, responseContext?: ResponseContext) {
@@ -100,9 +148,7 @@ export function findResultTextMessage(
     const message = messages[index];
     if (message.role === 'user') return undefined;
     if (message.role !== 'assistant' || message.type !== 'text' || (message.subAgentDepth ?? 0) > 0) continue;
-    const source = message.responseContext;
-    return message.content === text && source?.kind === context?.kind
-      && source?.triggerId === context?.triggerId && source?.taskId === context?.taskId
+    return message.content === text && sameResponseInput(message.responseContext, context)
       ? message : undefined;
   }
   return undefined;

@@ -5,6 +5,25 @@ import { __streamThinkingTesting } from '../../hooks/useStreamProcessor';
 import { buildInterruptedContinuationPrompt } from '../interrupted-continuation';
 
 describe('session-loader tool result recovery', () => {
+  it('preserves distinct native text slots across split records and cumulative snapshots', () => {
+    const text = { type: 'text', text: 'Repeated words in two intentional blocks.' };
+    const thinking = { type: 'thinking', thinking: 'PRIVATE_FIXTURE' };
+    const record = (uuid: string, content: any[], apiBlockIndex?: number) => ({
+      type: 'assistant', uuid, timestamp: 20, apiBlockIndex,
+      message: { id: 'sdk-answer', stop_reason: 'end_turn', content },
+    });
+    const loaded = parseSessionMessages([
+      record('thinking', [thinking], 0),
+      record('first', [text], 1),
+      record('second', [text], 2),
+      record('snapshot', [thinking, text, text]),
+    ]);
+    expect(loaded.messages.map((m) => ({ id: m.id, content: m.content }))).toEqual([
+      { id: 'sdk-answer_text_1', content: text.text },
+      { id: 'sdk-answer_text_2', content: text.text },
+    ]);
+  });
+
   it('preserves the emitting cwd for relative file links after disk hydration', () => {
     const cwd = '/Users/test/project/streams/08-l3-cells-draft';
     const loaded = parseSessionMessages([{

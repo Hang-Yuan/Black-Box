@@ -1,4 +1,5 @@
 import type { ChatMessage } from '../stores/chatStore';
+import { sameAssistantTextRecord } from './message-semantics';
 
 export function liveTranscriptRevisionKey(revision: {
   bytes: number;
@@ -19,7 +20,9 @@ export function sameTranscriptMessage(left: ChatMessage, right: ChatMessage): bo
     && left.nativeStopReason === right.nativeStopReason
     && left.responseContext?.kind === right.responseContext?.kind
     && left.responseContext?.triggerId === right.responseContext?.triggerId
+    && left.responseContext?.inputUuid === right.responseContext?.inputUuid
     && left.responseContext?.taskId === right.responseContext?.taskId
+    && left.assistantRecordUuid === right.assistantRecordUuid
     && left.resolved === right.resolved
     && left.interactionState === right.interactionState
     && (left.type !== 'question' || JSON.stringify(left.questions) === JSON.stringify(right.questions))
@@ -28,9 +31,9 @@ export function sameTranscriptMessage(left: ChatMessage, right: ChatMessage): bo
     && left.steerState === right.steerState;
 }
 
-/** Match a durable JSONL message to the optimistic foreground message that
- * represents the same user send. Claude assigns its UUID after Black Box has
- * already rendered the local bubble, so ids alone are insufficient. */
+/** Match a durable record to its live row. Assistant wrappers retain their
+ * UUID even when the SDK omits their API block index. User sends acquire their
+ * native UUID after the optimistic bubble is rendered. */
 export function findTranscriptMessageMatch(
   currentMessages: readonly ChatMessage[],
   durableMessage: ChatMessage,
@@ -38,6 +41,8 @@ export function findTranscriptMessageMatch(
 ): ChatMessage | undefined {
   const exact = currentMessages.find((message) => message.id === durableMessage.id);
   if (exact) return exact;
+  const assistant = currentMessages.find((message) => sameAssistantTextRecord(message, durableMessage));
+  if (assistant) return assistant;
   if (durableMessage.role !== 'user' || durableMessage.type !== 'text') return undefined;
 
   const checkpointMatch = currentMessages.find((message) => (

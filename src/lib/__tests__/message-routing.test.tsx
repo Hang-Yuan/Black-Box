@@ -11,6 +11,7 @@ const native = vi.hoisted(() => ({
   loadSession: vi.fn(async (): Promise<any[]> => []),
   getSessionFileRevision: vi.fn(async () => ({ bytes: 100, modifiedMs: 1 })),
   listSessions: vi.fn(async () => []),
+  saveWorkflowRuns: vi.fn(async () => undefined),
 }));
 vi.mock('../tauri-bridge', async (original) => {
   const actual = await original<typeof import('../tauri-bridge')>();
@@ -114,4 +115,96 @@ describe('live, background and durable message routing', () => {
     await reconcileDurableSessionTranscript('front');
     expect(store.getTab('front')!.messages[0]).toMatchObject({ presentation: 'progress', isFinalResponse: false, responseContext: { kind: 'monitor-progress' } });
   });
+
+  for (const route of ['front', 'back']) {
+    for (const syncBeforeResult of [true, false]) {
+      for (const withThinking of [true, false]) {
+        it(`renders one answer across SDK, JSONL and result (${route}, sync first=${syncBeforeResult}, thinking=${withThinking})`, async () => {
+          const send = (event: any) => route === 'front'
+            ? processor.handleStreamMessage({ ...event, __stdinId: `pipe-${route}` })
+            : processor.handleBackgroundStreamMessage({ ...event, __stdinId: `pipe-${route}` }, route);
+          const prompt = { type: 'user', uuid: 'input-record', timestamp: 10,
+            message: { content: 'Inspect the fixture' } };
+          const text = { type: 'text', text: 'Completed fixture report.\n\nAll checks are recorded.' };
+          const thinking = { type: 'thinking', thinking: 'PRIVATE_FIXTURE' };
+          const sdk = { type: 'assistant', uuid: 'sdk-record', timestamp: 20,
+            message: { id: 'sdk-answer', stop_reason: 'end_turn', content: withThinking ? [thinking, text] : [text] } };
+          useSessionStore.setState({ sessions: [{ id: route, cliResumeId: route,
+            path: '/fixture/split-blocks.jsonl', project: '/fixture', projectDir: '/fixture', modifiedAt: 1, preview: '' }] });
+          // Claude 2.1.312 persists each API block in its own wrapper. The
+          // wrapper array index is zero, while apiBlockIndex retains its slot.
+          native.loadSession.mockResolvedValue([
+            { ...prompt, promptId: 'native-prompt-id' },
+            ...(withThinking ? [{ ...sdk, uuid: 'thinking-record', apiBlockIndex: 0,
+              message: { ...sdk.message, content: [thinking] } }] : []),
+            { ...sdk, uuid: 'text-record', apiBlockIndex: withThinking ? 1 : 0,
+              message: { ...sdk.message, content: [text] } },
+          ]);
+          useChatStore.getState().addMessage(route, { id: prompt.uuid, role: 'user',
+            type: 'text', content: prompt.message.content, timestamp: prompt.timestamp });
+          send(prompt);
+          send(sdk);
+          if (syncBeforeResult) await reconcileDurableSessionTranscript(route);
+          send({ type: 'result', uuid: 'result-receipt', subtype: 'success', result: text.text });
+          await reconcileDurableSessionTranscript(route);
+          await reconcileDurableSessionTranscript(route);
+          const replies = useChatStore.getState().getTab(route)!.messages.filter((m) => m.role === 'assistant');
+          expect(replies).toHaveLength(1);
+          expect(replies[0]).toMatchObject({ id: `sdk-answer_text_${withThinking ? 1 : 0}`,
+            content: text.text, isFinalResponse: true, presentation: 'answer' });
+        });
+      }
+    }
+
+    for (const diskBeforeStream of [false, true]) {
+      it(`reconciles a split SDK wrapper without a block index (${route}, disk first=${diskBeforeStream})`, async () => {
+        const send = (event: any) => route === 'front'
+          ? processor.handleStreamMessage({ ...event, __stdinId: `pipe-${route}` })
+          : processor.handleBackgroundStreamMessage({ ...event, __stdinId: `pipe-${route}` }, route);
+        const prompt = { type: 'user', uuid: 'input-record', timestamp: 10,
+          message: { content: 'Inspect the fixture' } };
+        const text = { type: 'assistant', uuid: 'text-record', timestamp: 20,
+          message: { id: 'split-answer', stop_reason: 'end_turn', content: [{ type: 'text', text: 'One completed report.' }] } };
+        useSessionStore.setState({ sessions: [{ id: route, cliResumeId: route,
+          path: '/fixture/split-sdk.jsonl', project: '/fixture', projectDir: '/fixture', modifiedAt: 1, preview: '' }] });
+        native.loadSession.mockResolvedValue([{ ...prompt, promptId: 'native-prompt-id' }, { ...text, apiBlockIndex: 1 }]);
+        useChatStore.getState().addMessage(route, { id: prompt.uuid, role: 'user',
+          type: 'text', content: prompt.message.content, timestamp: prompt.timestamp });
+        send(prompt);
+        if (diskBeforeStream) await reconcileDurableSessionTranscript(route);
+        send(text);
+        await reconcileDurableSessionTranscript(route);
+        send({ type: 'result', uuid: 'result-receipt', subtype: 'success', result: 'One completed report.', __executionId: 'closed:1' });
+        // A late SDK wrapper and another disk refresh must retain the same row.
+        expect(useChatStore.getState().getTab(route)!.sessionMeta.closedExecutionIds).toContain('closed:1');
+        send({ ...text, __executionId: 'closed:1', message: { ...text.message,
+          stop_reason: null, content: [{ type: 'text', text: 'One completed' }] } });
+        expect(useChatStore.getState().getTab(route)!.messages.filter((m) => m.role === 'assistant'))
+          .toEqual([expect.objectContaining({ content: 'One completed report.', isFinalResponse: true })]);
+        expect(useChatStore.getState().getTab(route)!.sessionStatus).toBe('completed');
+        await reconcileDurableSessionTranscript(route);
+        const replies = useChatStore.getState().getTab(route)!.messages.filter((m) => m.role === 'assistant');
+        expect(replies).toHaveLength(1);
+        expect(replies[0]).toMatchObject({ content: 'One completed report.', isFinalResponse: true });
+      });
+    }
+
+    it(`preserves identical answers to separate human inputs (${route})`, () => {
+      const send = (event: any) => route === 'front'
+        ? processor.handleStreamMessage({ ...event, __stdinId: `pipe-${route}` })
+        : processor.handleBackgroundStreamMessage({ ...event, __stdinId: `pipe-${route}` }, route);
+      for (const turn of [1, 2]) {
+        const input = { type: 'user', uuid: `human-${turn}`, message: { content: 'Check again' } };
+        useChatStore.getState().addMessage(route, { id: input.uuid, role: 'user',
+          type: 'text', content: input.message.content, timestamp: turn });
+        send(input);
+        send({ ...answer, uuid: `record-${turn}`, message: { ...answer.message, id: `answer-${turn}` } });
+        send({ type: 'result', uuid: `result-${turn}`, subtype: 'success', result: 'File 12' });
+      }
+      const replies = useChatStore.getState().getTab(route)!.messages.filter((m) => m.role === 'assistant');
+      expect(replies).toHaveLength(2);
+      expect(replies.map((m) => m.responseContext?.triggerId)).toEqual(['human-1', 'human-2']);
+      expect(replies.every((m) => m.content === 'File 12' && m.isFinalResponse)).toBe(true);
+    });
+  }
 });

@@ -1,7 +1,7 @@
 import { projectExecutionEvent } from '../lib/execution-state';
 import { isCompactionActive, isCompactionEvent, projectCompactionEvent } from '../lib/compaction-state';
 import { pendingMessageFiles, pendingMessagePresentation } from '../lib/user-message-content';
-import { assistantMessageSemantics, findResultTextMessage, responseContextForEvent } from '../lib/message-semantics';
+import { assistantMessageSemantics, assistantTextMessageId, assistantTextRecordUuid, findResultTextMessage, logicalAssistantMessageId, responseContextForEvent, sameAssistantTextRecord } from '../lib/message-semantics';
 import { useCallback, useRef, type MutableRefObject } from 'react';
 import { APP_NAME } from '../lib/edition';
 import { useChatStore, generateMessageId, type ChatMessage } from '../stores/chatStore';
@@ -79,8 +79,8 @@ import { scheduleTerminalTranscriptReconciliation } from '../lib/live-transcript
 
 function liveAssistantSemantics(tabId: string, msg: any) {
   const tab = useChatStore.getState().getTab(tabId);
-  const id = msg.message?.id || msg.uuid;
-  const owned = id && tab?.messages.find((message) => message.id.startsWith(`${id}_text_`));
+  const id = logicalAssistantMessageId(msg);
+  const owned = id ? tab?.messages.find((message) => message.id.startsWith(`${id}_text_`)) : undefined;
   return assistantMessageSemantics(msg, owned?.responseContext ?? tab?.sessionMeta.responseContext);
 }
 
@@ -329,26 +329,29 @@ setOrphanDrainCallback(drainOrphanBuffer);
 export function applyLateAssistantSupplement(tabId: string, msg: any): void {
   if (msg.parent_tool_use_id) return;
   const store = useChatStore.getState();
-  const messageId = msg.message?.id || msg.uuid;
+  const messageId = logicalAssistantMessageId(msg);
   if (!messageId) return;
   for (const [index, block] of (msg.message?.content ?? []).entries()) {
     if (block.type !== 'text') continue;
     const content = sanitizeAssistantTextForDisplay(block.text ?? '');
     if (!content.trim() || isCliPlaceholder(block.text)) continue;
-    const id = `${messageId}_text_${index}`;
-    const existing = store.getTab(tabId)?.messages.find((item) => item.id === id);
+    const id = assistantTextMessageId(msg, index)!;
+    const record = { role: 'assistant' as const, type: 'text' as const,
+      assistantRecordUuid: assistantTextRecordUuid(msg) };
+    const existing = store.getTab(tabId)?.messages.find((item) => item.id === id
+      || sameAssistantTextRecord(item, record));
     const cwd = resolvedStreamMessageCwd(tabId, msg);
     if (existing?.isFinalResponse && existing.content.startsWith(content)) {
       const repairedCwd = preferMessageCwd(existing.cwd, cwd);
       if (repairedCwd && repairedCwd !== existing.cwd) {
-        store.updateMessage(tabId, id, { cwd: repairedCwd });
+        store.updateMessage(tabId, existing.id, { cwd: repairedCwd });
       }
       continue;
     }
     const meta = store.getTab(tabId)?.sessionMeta;
     const context = existing?.responseContext
       ?? (msg.__executionId === meta?.executionId ? meta?.responseContext : undefined);
-    store.addMessage(tabId, { id, role: 'assistant', type: 'text', content,
+    store.addMessage(tabId, { id, ...record, content,
       ...assistantMessageSemantics(msg, context),
       timestamp: existing?.timestamp ?? Date.now(),
       cwd });
@@ -839,14 +842,6 @@ function mergeThinkingContent(...parts: Array<string | undefined>) {
 
 function buildCommittedThinkingId(msgUuid: string | undefined) {
   return msgUuid ? `${msgUuid}__thinking_committed` : undefined;
-}
-
-function logicalAssistantMessageId(msg: any): string | undefined {
-  const sdkMessageId = typeof msg?.message?.id === 'string'
-    ? msg.message.id.trim()
-    : '';
-  if (sdkMessageId) return sdkMessageId;
-  return typeof msg?.uuid === 'string' && msg.uuid.trim() ? msg.uuid : undefined;
 }
 
 function resolveThinkingPersistence(
@@ -1790,13 +1785,12 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
               || shouldHoldPotentialContextDropGreeting(tabId, block.text)
               || !displayText.trim()
             ) continue;
-            const textId = bgAssistantMessageId
-              ? `${bgAssistantMessageId}_text_${blockIdx}`
-              : generateMessageId();
+            const textId = assistantTextMessageId(msg, blockIdx) ?? generateMessageId();
             store.addMessage(tabId, {
               id: textId,
               role: 'assistant', type: 'text',
               content: displayText,
+              assistantRecordUuid: assistantTextRecordUuid(msg),
               ...liveAssistantSemantics(tabId, msg),
               subAgentDepth: bgAgentDepth,
               timestamp: Date.now(),
@@ -3056,16 +3050,14 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
             ) continue;
             setActivityStatus({ phase: 'writing' });
             agentActions.updatePhase(agentId, 'writing');
-            // Use msg.uuid + block index as stable ID so re-delivered
-            // messages de-duplicate correctly in the store.
-            const textId = assistantMessageId
-              ? `${assistantMessageId}_text_${blockIdx}`
-              : generateMessageId();
+            // Keep full SDK messages and split JSONL wrappers on the same ID.
+            const textId = assistantTextMessageId(msg, blockIdx) ?? generateMessageId();
             addMessage({
               id: textId,
               role: 'assistant',
               type: 'text',
               content: displayText,
+              assistantRecordUuid: assistantTextRecordUuid(msg),
               ...liveAssistantSemantics(tabId, msg),
               subAgentDepth: agentDepth,
               timestamp: Date.now(),
