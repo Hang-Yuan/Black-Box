@@ -27,7 +27,7 @@ export interface ConversationMessage {
   sourceId: string;
   targetId: string;
   text: string;
-  status: 'queued' | 'dispatching' | 'delivered' | 'failed' | 'uncertain' | 'cancelled';
+  status: 'preparing' | 'queued' | 'dispatching' | 'delivered' | 'failed' | 'uncertain' | 'cancelled';
   createdAt: number;
   detail?: string | null;
   deliveryMode?: 'steer' | 'queue';
@@ -797,8 +797,8 @@ export const bridge = {
   listConversationMessages: () => invoke<ConversationMessage[]>('list_conversation_messages'),
   sendConversationMessage: (sourceId: string, targetId: string, message: string, clientKey: string, deliveryMode: 'steer' | 'queue' = 'steer') =>
     invoke<ConversationMessage>('send_conversation_message', { sourceId, targetId, message, clientKey, deliveryMode }),
-  createConversation: (sourceId: string, title: string, message: string, clientKey: string) =>
-    invoke<ConversationMessage>('create_conversation', { sourceId, title, message, clientKey }),
+  createConversation: (sourceId: string, title: string, message: string, clientKey: string, groupId?: string) =>
+    invoke<ConversationMessage>('create_conversation', { sourceId, title, message, clientKey, groupId }),
   registerConversationDraft: (id: string, project: string) =>
     invoke<void>('register_conversation_draft', { id, project }),
   discardConversationDraft: (id: string) => invoke<void>('discard_conversation_draft', { id }),

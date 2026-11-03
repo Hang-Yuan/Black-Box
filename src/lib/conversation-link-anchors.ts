@@ -7,6 +7,7 @@ const SEND_TOOLS = new Set([
   'mcp__blackbox_host__send_message',
   'mcp__blackbox_host__reply_message',
   'mcp__blackbox_host__create_conversation',
+  'mcp__blackbox_host__create_codex_conversation',
   'mcp__blackbox_host__send_codex_message',
 ]);
 

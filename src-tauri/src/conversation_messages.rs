@@ -70,6 +70,18 @@ pub(crate) fn open_at(path: &Path) -> Result<Connection, String> {
     let migration = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
+    let has_group: bool = migration.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('conversation_drafts') WHERE name='initial_group_id')",
+        [], |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !has_group {
+        migration
+            .execute(
+                "ALTER TABLE conversation_drafts ADD COLUMN initial_group_id TEXT",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+    }
     let has_mode: bool = migration.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peer_messages') WHERE name='delivery_mode')",
         [], |r| r.get(0),
@@ -287,8 +299,18 @@ pub(crate) fn list_at(db: &Connection) -> Result<Vec<ConversationMessage>, Strin
 }
 
 #[tauri::command]
-pub(crate) fn list_conversation_messages() -> Result<Vec<ConversationMessage>, String> {
-    list_at(&open()?)
+pub(crate) fn list_conversation_messages(
+    app: tauri::AppHandle,
+) -> Result<Vec<ConversationMessage>, String> {
+    let db = open()?;
+    if let Some(home) = dirs::home_dir() {
+        if crate::conversation_drafts::finish_group_assignments_at(&db, &home).is_ok_and(|n| n > 0)
+        {
+            use tauri::Emitter;
+            let _ = app.emit("session-groups-changed", ());
+        }
+    }
+    list_at(&db)
 }
 
 pub(crate) fn receipt_at(

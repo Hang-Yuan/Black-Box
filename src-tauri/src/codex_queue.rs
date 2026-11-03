@@ -14,14 +14,14 @@ const UNKNOWN: &str =
     "Codex background delivery: acceptance is unconfirmed; input will not be replayed";
 const WAKE_RETRY_SECONDS: i64 = 15;
 
-struct Desktop {
+pub(crate) struct Desktop {
     app: PathBuf,
-    cli: PathBuf,
+    pub(crate) cli: PathBuf,
 }
 
 impl Desktop {
     #[cfg(unix)]
-    fn locate(ipc: &crate::codex_bridge::DesktopIpc) -> Result<Self, String> {
+    pub(crate) fn locate(ipc: &crate::codex_bridge::DesktopIpc) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
         {
             Self::for_executable(&ipc.peer_executable()?)
@@ -83,15 +83,28 @@ impl Desktop {
     }
 }
 
-struct QueueWriter {
+pub(crate) struct QueueWriter {
     child: tokio::process::Child,
     input: Option<tokio::process::ChildStdin>,
     output: BufReader<tokio::process::ChildStdout>,
     next_id: u64,
+    creation_metadata: bool,
 }
 
 impl QueueWriter {
     async fn connect(cli: &Path, root: &Path, thread: &str) -> Result<Self, String> {
+        let mut writer = Self::connect_metadata(cli, root, false).await?;
+        writer
+            .request("thread/queue/list", json!({"threadId":thread,"limit":1}))
+            .await?;
+        Ok(writer)
+    }
+
+    pub(crate) async fn connect_metadata(
+        cli: &Path,
+        root: &Path,
+        creation_metadata: bool,
+    ) -> Result<Self, String> {
         let mut child = tokio::process::Command::new(cli)
             .args(["app-server", "--listen", "stdio://"])
             .env("CODEX_HOME", root)
@@ -109,6 +122,7 @@ impl QueueWriter {
             input,
             output,
             next_id: 0,
+            creation_metadata,
         };
         let hello = writer.request("initialize", json!({
             "clientInfo":{"name":"blackbox-queue-writer","version":env!("CARGO_PKG_VERSION")},
@@ -123,10 +137,6 @@ impl QueueWriter {
             return Err("Codex queue home mismatch".into());
         }
         writer.write(json!({"method":"initialized"})).await?;
-        // Capability check before acquiring any delivery claim or writing input.
-        writer
-            .request("thread/queue/list", json!({"threadId":thread,"limit":1}))
-            .await?;
         Ok(writer)
     }
 
@@ -141,12 +151,9 @@ impl QueueWriter {
             .map_err(|e| e.to_string())
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    pub(crate) async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
         // Keep this adapter metadata-only even when adding new call sites.
-        if !matches!(
-            method,
-            "initialize" | "thread/queue/list" | "thread/queue/add"
-        ) {
+        if !allowed_metadata_method(method, self.creation_metadata) {
             return Err("Codex queue writer cannot execute turns".into());
         }
         self.next_id += 1;
@@ -209,7 +216,7 @@ impl QueueWriter {
             .ok_or_else(|| "Missing Codex queue receipt".into())
     }
 
-    async fn close(mut self) {
+    pub(crate) async fn close(mut self) {
         self.input.take();
         // Only our metadata worker may be terminated. The desktop and all its
         // model processes are outside this worker's ownership.
@@ -220,6 +227,27 @@ impl QueueWriter {
             let _ = self.child.kill().await;
         }
     }
+}
+
+fn allowed_metadata_method(method: &str, creation: bool) -> bool {
+    method == "initialize"
+        || if creation {
+            // No queue/add here: adding to a loaded empty draft can execute a turn
+            // in this worker. Close it before the existing cold-thread dispatcher runs.
+            matches!(
+                method,
+                "project/list"
+                    | "model/list"
+                    | "config/read"
+                    | "thread/start"
+                    | "thread/read"
+                    | "thread/name/set"
+                    | "thread/settings/update"
+                    | "thread/metadata/update"
+            )
+        } else {
+            matches!(method, "thread/queue/list" | "thread/queue/add")
+        }
 }
 
 fn native_db(root: &Path, prefix: &str) -> Result<Connection, String> {
@@ -581,6 +609,28 @@ pub(crate) async fn submit(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn creation_worker_cannot_execute_or_queue_input_while_it_owns_a_draft() {
+        for method in [
+            "turn/start",
+            "thread/resume",
+            "thread/queue/add",
+            "thread/queue/start",
+            "thread/inject_items",
+        ] {
+            assert!(!super::allowed_metadata_method(method, true), "{method}");
+        }
+        for method in [
+            "thread/start",
+            "thread/settings/update",
+            "thread/name/set",
+            "project/list",
+            "model/list",
+        ] {
+            assert!(super::allowed_metadata_method(method, true));
+            assert!(!super::allowed_metadata_method(method, false));
+        }
+    }
     use super::*;
     const THREAD: &str = "10000000-0000-4000-8000-000000000001";
     const SOURCE: &str = "20000000-0000-4000-8000-000000000002";

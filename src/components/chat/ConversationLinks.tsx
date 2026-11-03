@@ -12,6 +12,7 @@ export function conversationLinkState(message: ConversationMessage, session: Ses
   const label = (cn: string, en: string) => ({ label: zh ? cn : en, preview: '' });
   const preview = (text: string) => text.replace(/\s+/g, ' ').trim().slice(0, 180);
   if (!session && !message.targetId.startsWith('codex:')) return label('会话不可用', 'Conversation unavailable');
+  if (message.status === 'preparing') return label('正在整理任务组', 'Preparing task group');
   if (message.status === 'failed') return label('未投递', 'Not delivered');
   if (message.status === 'uncertain') return label('投递结果待核实', 'Check delivery outcome');
   if (message.status === 'cancelled') return label('已取消', 'Cancelled');

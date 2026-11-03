@@ -15,6 +15,11 @@ const message: ConversationMessage = { id: 'r', sourceId: 'source', targetId: 't
 const session: SessionListItem = { id: 'target', preview: 'Review', path: '', cliResumeId: null, project: '/work', projectDir: '-work', modifiedAt: 1 };
 
 describe('compact linked conversations', () => {
+  it('keeps grouped creation visibly pending before sidebar assignment is durable', () => {
+    const preparing: ConversationMessage = { ...message, status: 'preparing' };
+    expect(conversationLinkState(preparing, session, undefined, true).label).toBe('正在整理任务组');
+    expect(conversationMessageStatus(preparing, false)).toBe('Preparing task group');
+  });
   it('shows a Codex transport failure on the send card instead of waiting to start', () => {
     const external: ConversationMessage = { ...message, status: 'queued', deliveryMode: 'steer',
       targetId: 'codex:10000000-0000-4000-8000-000000000001',

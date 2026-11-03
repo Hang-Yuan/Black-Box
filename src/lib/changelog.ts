@@ -19,6 +19,21 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.100', date: '2026-11-03',
+    highlights: {
+      zh: [
+        'Agent 创建 Black Box 对话时可指定任务组，并整理已有会话',
+        '支持选择本机 Codex 项目、模型和推理强度，创建对话并投递首条任务',
+        '创建请求支持回执去重，项目与模型偏好在创建进程退出后保留',
+      ],
+      en: [
+        'Choose a task group when agents create Black Box conversations and organize existing chats',
+        'Create Codex chats with a selected local project, model and reasoning effort, then deliver the first task',
+        'Reuse creation receipts on retries and preserve project and model preferences after the creator exits',
+      ],
+    },
+  },
+  {
     version: '0.14.99', date: '2026-10-27',
     highlights: {
       zh: [

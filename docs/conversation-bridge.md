@@ -1,6 +1,7 @@
 ---
 title: 双向会话通道
-version: 3
+version: 4
+updated: 2026-11-03
 ---
 
 # 双向会话通道
@@ -28,6 +29,49 @@ Black Box 在写入前持久记录唯一回执 ID；已交接的消息始终由�
 
 两端还可用 `list_groups`、`create_group`、`rename_group`、`move_conversation_to_group` 管理 Black Box 侧边栏分组。创建时用新 UUID 作为 `group_id`，同一次重试复用该 UUID；workspace 从列表结果复制。会话只可移入同工作区的组，`ungrouped` 表示移出当前分组。原会话内容保留。
 
+## 创建并整理 Black Box 对话
+
+`blackbox_host.create_conversation` 接受可选的 `group_id`。先用 `list_groups` 获取已有组，或用 `create_group` 建组，再把返回的组 ID 传入创建请求：
+
+```json
+{
+  "title": "本周项目复核",
+  "message": "检查本周项目的交付清单，并返回缺项。",
+  "client_key": "weekly-review-creation-1",
+  "group_id": "<同一工作区中已返回的组 UUID>"
+}
+```
+
+新对话沿用发起方的项目和模型偏好；省略 `group_id` 时保持未分组。指定组必须存在且属于同一工作区，校验失败时不创建对话。分组落盘后才放行首条任务；中途重启会恢复尚未完成的分组操作，期间回执显示「正在整理任务组」。重试复用原 `client_key` 和全部参数，后续的人为移动或移出分组会保留。已有对话仍通过 `move_conversation_to_group` 整理，组名通过 `rename_group` 调整。
+
+## 选择项目、模型和强度创建 Codex 对话
+
+Black Box 侧提供两个 MCP 工具：
+
+| 工具 | 用途 |
+|---|---|
+| `list_codex_creation_options` | 读取本机 Codex 已保存项目、模型及各模型支持的推理强度；传 `project_id` 可读取该项目的默认模型和强度。 |
+| `create_codex_conversation` | 在选定项目中创建有标题的新对话，并通过持久消息通道投递首条任务。 |
+
+先查询选项，再使用返回的实际值创建：
+
+```json
+{
+  "title": "项目实现检查",
+  "message": "检查当前项目的实现并汇报结果。",
+  "client_key": "implementation-review-creation-1",
+  "project_id": "<返回的项目 ID>",
+  "model": "<返回的 model 值>",
+  "reasoning_effort": "<该模型支持的 reasoningEffort 值>"
+}
+```
+
+`title`、`message`、`client_key`、`project_id` 必填。省略 `model` 或 `reasoning_effort` 时沿用所选项目的配置；显式指定时校验模型及强度组合。项目有多个根目录时，可用 `project_path` 选择其中一个返回的路径，默认使用第一个。此接口支持本机已有项目；不创建项目、worktree 或云端环境。Codex 桌面与已连接的双向通道需可用。
+
+创建使用与实际桌面匹配的 CLI，仅调用原生元数据接口，保存标题、项目和有效模型偏好。创建 worker 退出后，首条任务才交给现有持久投递器，模型执行归桌面负责。返回的 `targetId` 和消息回执可用于打开对话、查询投递及关联回信；收到创建回执尚不代表任务已经执行完毕。
+
+同一 `client_key` 只绑定一组创建参数。请求中断后必须复用原 key；已完成创建直接返回原回执，原生创建响应丢失时按专属创建标记查回同一对话。身份无法确认或参数保存不完整时返回具体错误并保留记录，不盲建第二个对话；需核对现有对话后再继续。已被使用的未完成创建不会被重命名或改动项目。
+
 本机 HTTP 通道只绑定回环地址，使用每次启动生成的令牌；描述文件与目录分别为 0600 / 0700，并拒绝浏览器 Origin 请求。断开通道会等待正在投递的请求记录结果，随后停止收发，保留配置备份和消息回执。
 
 验收入口：`bash scripts/run-isolated.sh cargo test --manifest-path src-tauri/Cargo.toml --lib`；原生通道测试通过 `BLACKBOX_BRIDGE_REPORT_DIR=<报告目录> bash scripts/run-isolated.sh python3 scripts/conversation-bridge-smoke.py` 运行。原生测试使用隔离 HOME、模拟 Codex IPC 和捕获的 Black Box stdin，不调用付费模型。生产环境真实模型双向回信另行验收。
@@ -35,3 +79,5 @@ Black Box 在写入前持久记录唯一回执 ID；已交接的消息始终由�
 大状态包回归由 Rust Unix socket 测试覆盖 64 MiB 分片传输、帧边界、状态提取和超限拒绝；原生通道测试可加 `BLACKBOX_BRIDGE_SNAPSHOT_PADDING_BYTES=67108864` 使用同等大小的模拟历史。显式指定 `BLACKBOX_CODEX_READONLY_PROBE_THREAD=<会话 UUID>` 后，可运行 `cargo test --manifest-path src-tauri/Cargo.toml --lib codex_bridge::tests::live_read_only_snapshot -- --ignored --nocapture` 核对实际桌面状态，输出仅含状态元数据，不启动或引导会话。
 
 后台队列协议通过 `bash scripts/run-isolated.sh python3 scripts/native-codex-queue-smoke.py` 检查。该测试使用本机随 App 安装的 Codex CLI、独立 HOME 子目录和禁用的本机模型端口，调用实际 Rust 队列写入器；再模拟桌面协调器调用原生 resume / queue-start，核对原回执 ID 与已保存模型。它不向生产桌面发送 wake URL；真实桌面的后台唤醒与业务双向回信保持独立验收项。
+
+原生创建协议通过 `bash scripts/run-isolated.sh python3 scripts/native-codex-creation-smoke.py` 检查。使用隔离项目与禁用的本机模型端口，调用实际 Rust 创建适配器，核对进程退出后标题、项目、模型和强度仍保留，重复请求返回同一对话、首条任务只入队一次，以及原生执行器接受原回执 ID。已在 CLI `0.166.0-alpha.5.1` 验证；测试不向生产桌面发送 wake URL，不调用付费模型，生产桌面展示与业务回信另行验收。

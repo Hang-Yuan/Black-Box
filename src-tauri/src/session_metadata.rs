@@ -888,6 +888,60 @@ pub(crate) fn mutate_group(operation: &str, args: &Value) -> Result<Value, Strin
     mutate_group_in(&current_home()?, operation, args)
 }
 
+pub(crate) fn validate_creation_group(
+    home: &Path,
+    id: &str,
+    workspace: &str,
+) -> Result<(), String> {
+    with_authority_lock(|| {
+        let authority = read_authority_unlocked(home)?;
+        let group = authority
+            .groups
+            .iter()
+            .find(|g| g.id == id)
+            .ok_or("Unknown task group")?;
+        if group.workspace != workspace {
+            return Err("Task group belongs to another workspace".into());
+        }
+        Ok(())
+    })
+}
+
+/// Complete a durable draft's initial assignment. A retry must not undo a
+/// subsequent sidebar move or removal, including after a crash at the DB boundary.
+pub(crate) fn assign_creation_group(
+    home: &Path,
+    id: &str,
+    workspace: &str,
+    session: &str,
+) -> Result<(), String> {
+    with_authority_lock(|| {
+        let mut authority = read_authority_unlocked(home)?;
+        if authority
+            .groups
+            .iter()
+            .any(|g| g.session_ids.iter().any(|s| s == session))
+            || authority
+                .tombstones
+                .removed_group_memberships
+                .iter()
+                .any(|r| r.session_id == session)
+        {
+            return Ok(());
+        }
+        let mut groups = authority.groups.clone();
+        let group = groups
+            .iter_mut()
+            .find(|g| g.id == id)
+            .ok_or("Unknown task group")?;
+        if group.workspace != workspace {
+            return Err("Task group belongs to another workspace".into());
+        }
+        group.session_ids.push(session.into());
+        persist_groups(home, &mut authority, groups)
+    })
+}
+
 fn load_custom_previews_in(home: &Path) -> Result<Value, String> {
     with_authority_lock(|| {
         let authority = read_authority_unlocked(home)?;
@@ -1759,6 +1813,113 @@ pub(crate) fn migrate_legacy_client_sessions() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn creating_in_a_group_preserves_identity_and_later_sidebar_edits() {
+        use crate::{conversation_drafts::create_with_group_at, conversation_messages};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let cwd = home.to_str().unwrap();
+        let workspace = crate::host_tools::workspace_key(cwd);
+        let mut db = conversation_messages::open_at(&home.join("messages.sqlite")).unwrap();
+        let source = "10000000-0000-4000-8000-000000000009";
+        let group = "10000000-0000-4000-8000-000000000001";
+        let other = "10000000-0000-4000-8000-000000000002";
+        for (id, ws) in [(group, workspace.as_str()), (other, "~/another")] {
+            super::mutate_group_in(
+                home,
+                "create_group",
+                &json!({"group_id":id,"label":id,"workspace":ws}),
+            )
+            .unwrap();
+        }
+        for id in [other, "missing"] {
+            assert!(create_with_group_at(
+                &mut db,
+                Some(home),
+                source,
+                cwd,
+                "Task",
+                "begin",
+                "once",
+                Some(id)
+            )
+            .is_err());
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM conversation_drafts", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let first = create_with_group_at(
+            &mut db,
+            Some(home),
+            source,
+            cwd,
+            "Task",
+            "begin",
+            "once",
+            Some(group),
+        )
+        .unwrap();
+        assert_eq!(first.status, "queued");
+        let groups = super::load_session_groups_in(home).unwrap();
+        assert!(groups
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["id"] == group && g["sessionIds"] == json!([first.target_id])));
+        assert!(create_with_group_at(
+            &mut db,
+            Some(home),
+            source,
+            cwd,
+            "Task",
+            "begin",
+            "once",
+            None
+        )
+        .is_err());
+        super::mutate_group_in(
+            home,
+            "move_conversation_to_group",
+            &json!({"group_id":"ungrouped","session_id":first.target_id,"workspace":workspace}),
+        )
+        .unwrap();
+        // Simulate a crash after metadata assignment, before releasing delivery.
+        db.execute(
+            "UPDATE peer_messages SET status='preparing' WHERE id=?1",
+            [&first.id],
+        )
+        .unwrap();
+        assert!(!conversation_messages::claim_at(&db, &first.id).unwrap());
+        let replay = create_with_group_at(
+            &mut db,
+            Some(home),
+            source,
+            cwd,
+            "Task",
+            "begin",
+            "once",
+            Some(group),
+        )
+        .unwrap();
+        assert_eq!(replay, first);
+        assert!(super::load_session_groups_in(home)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g["sessionIds"].as_array().unwrap().is_empty()));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM conversation_drafts", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
     #[test]
     fn mcp_groups_are_atomic_idempotent_and_preserve_conversations() {
         let dir = tempfile::tempdir().unwrap();

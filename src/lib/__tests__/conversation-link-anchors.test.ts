@@ -60,7 +60,7 @@ describe('conversation links belong to the sending reply', () => {
       .toEqual([['a1', [receipt]]]);
   });
 
-  it.each(['create_conversation', 'reply_message', 'send_codex_message'])('anchors %s receipts as well', (name) => {
+  it.each(['create_conversation', 'create_codex_conversation', 'reply_message', 'send_codex_message'])('anchors %s receipts as well', (name) => {
     const tool = send('s1', receipt, {
       toolName: `mcp__blackbox_host__${name}`,
       toolResultContent: JSON.stringify({ content: [{ type: 'text', text: JSON.stringify(receipt) }] }),

@@ -30,7 +30,7 @@ export function ConversationTools() {
   const [access, setAccess] = useState(OFF);
   const [connection, setConnection] = useState('');
   const durable = Boolean(id && /^[0-9a-f-]{36}$/i.test(id));
-  const pending = messages.filter((m) => m.status === 'queued' || m.status === 'dispatching').length;
+  const pending = messages.filter((m) => m.status === 'preparing' || m.status === 'queued' || m.status === 'dispatching').length;
   const label = (sessionId: string) => names[sessionId]
     || codexConversations.find((s) => s.id === sessionId)?.title
     || sessions.find((s) => s.id === sessionId)?.preview || sessionId;

@@ -33,6 +33,7 @@ export function conversationMessageStatus(message: ConversationMessage, zh: bool
   const wait = conversationDeliveryWait(message, zh);
   if (wait) return wait.label;
   const labels: Record<string, [string, string]> = {
+    preparing: ['正在整理任务组', 'Preparing task group'],
     queued: message.deliveryMode === 'queue' ? ['排队中', 'Queued'] : ['等待投递', 'Waiting to deliver'],
     dispatching: ['投递中', 'Delivering'],
     delivered: ['已投递', 'Delivered'],

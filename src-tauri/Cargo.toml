@@ -1,6 +1,6 @@
 [package]
 name = "blackbox"
-version = "0.14.99"
+version = "0.14.100"
 description = "Black Box - A beautiful GUI for Claude Code"
 authors = ["TinyZ"]
 license = "Apache-2.0"
