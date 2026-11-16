@@ -19,6 +19,19 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.102', date: '2026-11-17',
+    highlights: {
+      zh: [
+        '兼容新版 Codex 桌面端的会话状态协议，修复消息停留在“连接版本不兼容”的问题',
+        '保留原消息回执，恢复空闲投递与运行中引导；连接结果不明时继续核对，避免重复发送',
+      ],
+      en: [
+        'Support the updated Codex desktop state protocol so messages no longer stall with an incompatible-version warning',
+        'Preserve existing receipts for idle delivery and active steering, and reconcile uncertain outcomes without duplicate sends',
+      ],
+    },
+  },
+  {
     version: '0.14.100', date: '2026-11-03',
     highlights: {
       zh: [

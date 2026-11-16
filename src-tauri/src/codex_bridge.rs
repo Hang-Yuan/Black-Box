@@ -13,6 +13,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const MAX_IPC_FRAME_BYTES: u32 = 256 * 1024 * 1024;
 const NO_LOADED_OWNER: &str = "Codex conversation needs background resume";
 
+fn require_state_protocol(version: &Value) -> Result<(), String> {
+    // Audited snapshot projections: v11 and v13 retain resumeState, requests
+    // and threadRuntimeStatus. v13 still uses start-turn v2 / steer-turn v1.
+    // Do not infer compatibility for uninspected intermediate/future versions.
+    match version.as_u64() {
+        Some(11 | 13) => Ok(()),
+        _ => Err(format!(
+            "Unsupported Codex state protocol {version}; supported versions: 11, 13"
+        )),
+    }
+}
+
 #[derive(Deserialize)]
 struct FrameMethod {
     method: Option<String>,
@@ -472,9 +484,7 @@ impl DesktopIpc {
                 {
                     continue;
                 }
-                if row["version"] != 11 {
-                    return Err("Unsupported Codex state protocol".into());
-                }
+                require_state_protocol(&row["version"])?;
                 if row["params"]["change"]["type"] == "snapshot" {
                     let state = row["params"]["change"]["conversationState"].clone();
                     if state["id"] != id || state["hostId"] != "local" {
@@ -656,33 +666,41 @@ mod tests {
         }
     }
 
-    fn snapshot_frame(state: Value) -> Value {
-        json!({"type":"broadcast","method":"thread-stream-state-changed","version":11,
+    fn snapshot_frame(state: Value, version: u32) -> Value {
+        json!({"type":"broadcast","method":"thread-stream-state-changed","version":version,
             "sourceClientId":"fixture-owner","params":{"conversationId":THREAD,"hostId":"local",
             "change":{"type":"snapshot","conversationState":state}}})
     }
 
     #[test]
     fn snapshot_projection_keeps_readiness_but_discards_private_content() {
-        let mut source = state("active");
-        source["turns"] = json!([{"reasoning":"private reasoning", "output":"private output"}]);
-        source["requests"] = json!([{"method":"approval", "private":"private request"}]);
-        let decoded = decode_frame(&serde_json::to_vec(&snapshot_frame(source)).unwrap()).unwrap();
-        let projected = &decoded["params"]["change"]["conversationState"];
-        assert_eq!(projected["id"], THREAD);
-        assert_eq!(projected["requests"], json!([null]));
-        assert!(matches!(readiness(projected, "steer"), Readiness::Wait(_)));
-        assert!(!decoded.to_string().contains("private"));
-        assert!(projected.get("turns").is_none());
-        for key in ["requests", "resumeState", "threadRuntimeStatus"] {
-            let mut incomplete = state("idle");
-            incomplete.as_object_mut().unwrap().remove(key);
+        for version in [11, 13] {
+            let mut source = state("active");
+            source["turns"] = json!([{"reasoning":"private reasoning", "output":"private output"}]);
+            source["turnHistory"] = json!({"kind":"canonical","private":"private history"});
+            source["requests"] = json!([{"method":"approval", "private":"private request"}]);
             let decoded =
-                decode_frame(&serde_json::to_vec(&snapshot_frame(incomplete)).unwrap()).unwrap();
-            assert!(matches!(
-                readiness(&decoded["params"]["change"]["conversationState"], "steer"),
-                Readiness::Wait(_)
-            ));
+                decode_frame(&serde_json::to_vec(&snapshot_frame(source, version)).unwrap())
+                    .unwrap();
+            require_state_protocol(&decoded["version"]).unwrap();
+            let projected = &decoded["params"]["change"]["conversationState"];
+            assert_eq!(projected["id"], THREAD);
+            assert_eq!(projected["requests"], json!([null]));
+            assert!(matches!(readiness(projected, "steer"), Readiness::Wait(_)));
+            assert!(!decoded.to_string().contains("private"));
+            assert!(projected.get("turns").is_none());
+            for key in ["requests", "resumeState", "threadRuntimeStatus"] {
+                let mut incomplete = state("idle");
+                incomplete.as_object_mut().unwrap().remove(key);
+                let decoded = decode_frame(
+                    &serde_json::to_vec(&snapshot_frame(incomplete, version)).unwrap(),
+                )
+                .unwrap();
+                assert!(matches!(
+                    readiness(&decoded["params"]["change"]["conversationState"], "steer"),
+                    Readiness::Wait(_)
+                ));
+            }
         }
     }
 
@@ -696,7 +714,7 @@ mod tests {
         };
         // Match a real long conversation (> 60 MiB). Place readiness after the
         // large history to prove it is read, not guessed from a truncated frame.
-        let mut bytes = br#"{"type":"broadcast","method":"thread-stream-state-changed","version":11,"sourceClientId":"fixture-owner","params":{"conversationId":"fixture","change":{"type":"snapshot","conversationState":{"turns":[{"content":""#.to_vec();
+        let mut bytes = br#"{"type":"broadcast","method":"thread-stream-state-changed","version":13,"sourceClientId":"fixture-owner","params":{"conversationId":"fixture","change":{"type":"snapshot","conversationState":{"turns":[{"content":""#.to_vec();
         bytes.resize(bytes.len() + 64 * 1024 * 1024, b'x');
         bytes.extend_from_slice(br#""}],"id":"fixture","hostId":"local","cwd":"/fixture","resumeState":"resumed","requests":[],"threadRuntimeStatus":{"type":"idle","activeFlags":[]}}}}}"#);
         let writer = tokio::spawn(async move {
@@ -830,8 +848,8 @@ mod tests {
     #[cfg(unix)]
     async fn fake_desktop(
         path: PathBuf,
-        active: bool,
-        disconnect_after_accept: bool,
+        snapshot: Value,
+        expected_delivery: Option<(bool, bool)>,
     ) -> tokio::task::JoinHandle<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(
@@ -860,10 +878,14 @@ mod tests {
             wire.write(json!({"type":"response","requestId":discover["requestId"],"method":"thread-owner-discovery","resultType":"success","handledByClientId":"fixture-owner","result":{"supportsUntrustedAppInput":true}})).await.unwrap();
             let following = wire.read_frame().await.unwrap();
             assert_eq!(following["params"]["following"], true);
-            wire.write(json!({"type":"broadcast","method":"thread-stream-state-changed","version":11,"sourceClientId":"fixture-owner",
-                "params":{"conversationId":THREAD,"change":{"type":"snapshot","conversationState":state(if active {"active"} else {"idle"})}}})).await.unwrap();
+            wire.write(snapshot).await.unwrap();
             let following = wire.read_frame().await.unwrap();
             assert_eq!(following["params"]["following"], false);
+            let Some((active, disconnect_after_accept)) = expected_delivery else {
+                // The client must disconnect without sending any mutation.
+                assert!(wire.read_frame().await.is_err());
+                return;
+            };
             let send = wire.read_frame().await.unwrap();
             assert_eq!(send["sourceClientId"], "fixture-bridge");
             assert_eq!(send["targetClientId"], "fixture-owner");
@@ -886,18 +908,62 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn native_ipc_idle_start_active_steer_and_unknown_outcome() {
-        for (active, disconnect) in [(false, false), (true, false), (true, true)] {
+        for version in [11, 13] {
+            for (active, disconnect) in [(false, false), (true, false), (true, true)] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("ipc.sock");
+                let server = fake_desktop(
+                    path.clone(),
+                    snapshot_frame(state(if active { "active" } else { "idle" }), version),
+                    Some((active, disconnect)),
+                )
+                .await;
+                let mut ipc = DesktopIpc::connect(&path).await.unwrap();
+                let (owner, state) = ipc.snapshot(THREAD).await.unwrap();
+                let result = ipc.deliver(&owner, &state, &message()).await;
+                if disconnect {
+                    assert!(result.is_err());
+                } else {
+                    assert_eq!(result.unwrap(), if active { "steered" } else { "resumed" });
+                }
+                server.await.unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unknown_protocol_or_incomplete_snapshot_never_sends_and_unsubscribes() {
+        let mut cases = Vec::new();
+        for version in [Value::Null, json!(10), json!(12), json!(14)] {
+            let mut frame = snapshot_frame(state("idle"), 13);
+            frame["version"] = version;
+            cases.push((frame, Some("Unsupported Codex state protocol")));
+        }
+        for key in ["requests", "resumeState", "threadRuntimeStatus"] {
+            let mut incomplete = state("idle");
+            incomplete.as_object_mut().unwrap().remove(key);
+            cases.push((snapshot_frame(incomplete, 13), None));
+        }
+        let mut wrong_identity = state("idle");
+        wrong_identity["id"] = json!(SOURCE);
+        cases.push((
+            snapshot_frame(wrong_identity, 13),
+            Some("identity mismatch"),
+        ));
+        for (frame, expected_error) in cases {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("ipc.sock");
-            let server = fake_desktop(path.clone(), active, disconnect).await;
+            let server = fake_desktop(path.clone(), frame, None).await;
             let mut ipc = DesktopIpc::connect(&path).await.unwrap();
-            let (owner, state) = ipc.snapshot(THREAD).await.unwrap();
-            let result = ipc.deliver(&owner, &state, &message()).await;
-            if disconnect {
-                assert!(result.is_err());
+            let result = ipc.snapshot(THREAD).await;
+            if let Some(error) = expected_error {
+                assert!(result.unwrap_err().contains(error));
             } else {
-                assert_eq!(result.unwrap(), if active { "steered" } else { "resumed" });
+                let (owner, state) = result.unwrap();
+                assert!(ipc.deliver(&owner, &state, &message()).await.is_err());
             }
+            drop(ipc);
             server.await.unwrap();
         }
     }
