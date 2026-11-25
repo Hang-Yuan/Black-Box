@@ -1,7 +1,7 @@
 ---
 title: 双向会话通道
-version: 6
-updated: 2026-11-25
+version: 7
+updated: 2026-11-26
 ---
 
 # 双向会话通道
@@ -17,7 +17,9 @@ updated: 2026-11-25
 
 默认 `steer` 按运行中 Codex 的连接能力投递：共享本机 app-server 支持直接送入当前回合；仍提供兼容即时引导接口的旧版桌面沿原接口投递。未启用共享连接的新版桌面使用原生持久队列，卡片显示“已进入 Codex 队列”，由桌面在空闲后接收。显式 `queue` 保留排队语义。审批、压缩或状态不明确时保留消息，等待目标恢复可接收状态。
 
-共享连接要求 Codex 桌面本身使用 `CODEX_APP_SERVER_USE_LOCAL_DAEMON=1` 启动，并连接本用户 `CODEX_HOME/app-server-control/app-server-control.sock`。Black Box 仅连接现有执行器，核验目录权限、进程签名、随桌面安装的 CLI 路径和 Codex home；不会启动另一个执行器接管生产会话。桌面连接模式切换涉及重启，必须另行安排，升级 Black Box 本身不会自动切换。此路径已完成隔离原生协议验收，生产桌面切换和端到端界面验收仍待完成。
+共享连接由 Codex 桌面经 `CODEX_CLI_PATH` 启动 Black Box 的 `--codex-desktop-relay` 入口。入口读取本机私有配置，保留桌面当次启动的参数、登录环境和工具连接，将标准输入输出透明转接到同一个 Codex CLI 的本机 Unix socket。配置必须绑定已核验的 CLI 完整哈希、桌面可执行路径、Codex home，以及使用 CLI 覆盖入口时需要补回的工具工作目录和 Git 运行参数。桌面本次生成的 `CODEX_APP_TOOLS_PIPE_PATH` 必须继承，禁止保存旧值。CLI 更新后哈希不匹配时直接启动原 CLI，自动引导待重新核验。
+
+Black Box 核验私有目录和记录权限、实时桌面 → 转接器 → CLI 的父子进程链、socket 对端 PID、OpenAI 签名与 Codex home。共享模式不凭环境变量或 socket 存在判定。桌面退出后转接器只请求自己启动的 CLI 正常退出，并等待其结束；锁阻止重复执行器接管。桌面重启和本机配置启用需安排在当前任务允许的时机。安装 App 本身不代表桌面已经使用新连接。
 
 自动引导先读取实时状态与当前回合 ID，再用 `turn/steer` 的 `expectedTurnId` 条件提交。已保存的 v103 原生队列项须通过原生 `thread/queue/delete` 确认移除后才转入当前回合。每次提交前持久记录阶段；失去回执时保留待核实状态，不重新提交。完整接收回执确认后释放下一条消息，连续来信可以进入同一回合。模型与权限沿用目标会话。
 
@@ -91,3 +93,5 @@ Black Box 侧提供两个 MCP 工具：
 原生创建协议通过 `bash scripts/run-isolated.sh python3 scripts/native-codex-creation-smoke.py` 检查。使用隔离项目与禁用的本机模型端口，调用实际 Rust 创建适配器，核对进程退出后标题、项目、模型和强度仍保留，重复请求返回同一对话、首条任务只入队一次，以及原生执行器接受原回执 ID。已在 CLI `0.166.0-alpha.5.1` 验证；测试不向生产桌面发送 wake URL，不调用付费模型，生产桌面展示与业务回信另行验收。
 
 独立桌面发现的只读探针：显式设置 `BLACKBOX_CODEX_READONLY_PROBE_THREAD=<现有会话 UUID>` 后运行 `codex_queue::tests::live_read_only_native_desktop` 忽略测试。它核验正在运行的 App 和 CLI 签名，并读取该会话队列；不写入输入、不调用 wake、不执行模型。开发隔离环境禁止向生产桌面发送 wake URL。
+
+桌面转接器验收入口为 `scripts/native-codex-relay-smoke.py`：隔离 HOME 中启动 App 随附的实际 CLI，经转接器标准输入输出模拟桌面，核验启动参数、动态工具环境、连续引导、旧队列转入和重启后的回执。模型由本机确定性响应服务模拟，不读取生产凭据。生产桌面的真实进程归属和界面行为须在启用并重启后独立核对。

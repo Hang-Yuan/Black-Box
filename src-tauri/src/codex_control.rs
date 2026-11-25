@@ -29,7 +29,7 @@ enum RpcError {
 
 impl Control {
     async fn connect(desktop: &Desktop, root: &Path) -> Result<Option<Self>, String> {
-        if !desktop.uses_shared_control().await? {
+        if !desktop.uses_shared_control(root).await? {
             return Ok(None);
         }
         let path = root.join("app-server-control/app-server-control.sock");
@@ -39,7 +39,7 @@ impl Control {
             .map_err(|_| "Codex shared executor connection timed out")?
             .map_err(|_| "Codex shared executor is unavailable")?;
         #[cfg(target_os = "macos")]
-        desktop.verify_control_peer(&stream).await?;
+        desktop.verify_control_peer(&stream, root).await?;
         #[cfg(not(target_os = "macos"))]
         return Err("Unsupported Codex shared executor platform".into());
         Self::handshake(stream, root).await.map(Some)

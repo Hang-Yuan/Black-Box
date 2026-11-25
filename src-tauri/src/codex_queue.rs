@@ -130,29 +130,24 @@ impl Desktop {
         Ok(())
     }
 
-    /// The desktop must explicitly be using its supported shared daemon.
-    /// An unrelated daemon with the same home is not the desktop's executor.
-    pub(crate) async fn uses_shared_control(&self) -> Result<bool, String> {
+    /// Require the relay's live Desktop -> relay -> executor ownership chain.
+    /// A socket or an environment flag alone cannot establish that ownership.
+    pub(crate) async fn uses_shared_control(&self, root: &Path) -> Result<bool, String> {
         self.ensure_running()?;
         let Some((pid, _)) = &self.process else { return Ok(false) };
-        let output = tokio::time::timeout(Duration::from_secs(3),
-            tokio::process::Command::new("/bin/ps")
-                .args(["eww", "-p", &pid.to_string(), "-o", "command="])
-                .stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output())
-            .await.map_err(|_| "Codex process inspection timed out")?
-            .map_err(|_| "Cannot inspect Codex connection mode")?;
-        // Do not log process arguments or environment: they may contain secrets.
-        if !output.status.success() { return Ok(false); }
-        let output = String::from_utf8_lossy(&output.stdout);
-        let values: Vec<_> = output.split_ascii_whitespace().collect();
-        Ok(values.contains(&"CODEX_APP_SERVER_USE_LOCAL_DAEMON=1")
-            && !values.contains(&"CODEX_APP_SERVER_FORCE_CLI=1")
-            && !values.iter().any(|v| v.starts_with("CODEX_CLI_PATH=") && *v != "CODEX_CLI_PATH="))
+        #[cfg(target_os = "macos")]
+        return Ok(crate::codex_relay::owns_executor(root, *pid, &self.cli, None));
+        #[cfg(not(target_os = "macos"))]
+        { let _ = (pid, root); Ok(false) }
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) async fn verify_control_peer(&self, stream: &tokio::net::UnixStream) -> Result<(), String> {
+    pub(crate) async fn verify_control_peer(&self, stream: &tokio::net::UnixStream, root: &Path) -> Result<(), String> {
         let cred = stream.peer_cred().map_err(|e| e.to_string())?;
+        let Some((pid, _)) = &self.process else { return Err("Missing Codex desktop identity".into()) };
+        if !crate::codex_relay::owns_executor(root, *pid, &self.cli, cred.pid()) {
+            return Err("Codex executor does not belong to the running desktop relay".into());
+        }
         let executable = cred.pid().and_then(process_executable)
             .ok_or("Cannot identify Codex shared executor")?;
         if executable.canonicalize().map_err(|_| "Cannot resolve Codex shared executor")?
@@ -164,7 +159,7 @@ impl Desktop {
 }
 
 #[cfg(target_os = "macos")]
-fn process_executable(pid: i32) -> Option<PathBuf> {
+pub(crate) fn process_executable(pid: i32) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of_val(&info) as i32;
@@ -190,7 +185,7 @@ fn process_executable(pid: i32) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn running_desktops() -> Result<Vec<(i32, PathBuf)>, String> {
+pub(crate) fn running_desktops() -> Result<Vec<(i32, PathBuf)>, String> {
     use cocoa::base::{id, nil};
     use cocoa::foundation::{NSAutoreleasePool, NSString};
     use objc::{class, msg_send, sel, sel_impl};
@@ -216,7 +211,7 @@ fn running_desktops() -> Result<Vec<(i32, PathBuf)>, String> {
 }
 
 #[cfg(target_os = "macos")]
-async fn verify_signature(path: &Path, identifier: Option<&str>) -> Result<(), String> {
+pub(crate) async fn verify_signature(path: &Path, identifier: Option<&str>) -> Result<(), String> {
     let mut requirement =
         "=anchor apple generic and certificate leaf[subject.OU] = \"2DC432GLL2\"".to_owned();
     if let Some(identifier) = identifier {

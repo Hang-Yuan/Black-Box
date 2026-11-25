@@ -9,6 +9,19 @@ mod codex_creation;
 #[cfg(unix)]
 mod codex_control;
 mod codex_queue;
+#[cfg(target_os = "macos")]
+mod codex_relay;
+#[cfg(target_os = "macos")]
+pub fn run_codex_desktop_relay(args: &[String]) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;
+    let result = runtime.block_on(codex_relay::run(args));
+    // A signal can end the relay while the desktop still holds stdin open.
+    // Tokio's blocking stdin read cannot be cancelled. The owned CLI has already
+    // exited here; do not let that idle reader prevent this process from exiting.
+    runtime.shutdown_background();
+    result
+}
 mod commands;
 mod compaction_hook;
 mod computer_use;

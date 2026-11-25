@@ -8,6 +8,14 @@ fn main() {
     }
 
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    if arguments.first().is_some_and(|a| a == "--codex-desktop-relay") {
+        if let Err(error) = blackbox_lib::run_codex_desktop_relay(&arguments[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if arguments.as_slice() == ["--conversation-mcp"] {
         if let Err(error) = blackbox_lib::run_conversation_mcp() {
             eprintln!("{error}");

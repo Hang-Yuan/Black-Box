@@ -19,6 +19,19 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.105', date: '2026-11-26',
+    highlights: {
+      zh: [
+        '配置并启用 Codex 桌面转接器后，来信可直接引导正在执行的回合',
+        '保留桌面当次的工具连接与权限；连续来信和重启恢复沿原回执去重',
+      ],
+      en: [
+        'After configuring the Codex desktop relay, incoming messages can steer the active turn directly',
+        'Preserve the desktop session’s tools and permissions, with receipt-based deduplication across continuous delivery and restarts',
+      ],
+    },
+  },
+  {
     version: '0.14.103', date: '2026-11-25',
     highlights: {
       zh: [
