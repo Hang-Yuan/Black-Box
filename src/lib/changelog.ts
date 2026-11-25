@@ -19,6 +19,13 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.106', date: '2026-11-26',
+    highlights: {
+      zh: ['修复 Codex 转接器已启动时，来信仍因原生连接地址兼容检查停在队列的问题'],
+      en: ['Allow native Codex socket links so incoming messages can reach an active desktop relay'],
+    },
+  },
+  {
     version: '0.14.105', date: '2026-11-26',
     highlights: {
       zh: [

@@ -10,7 +10,7 @@ repo = pathlib.Path(__file__).resolve().parent.parent
 profile = pathlib.Path(os.environ['BLACKBOX_DEV_PROFILE_ROOT'])
 assert pathlib.Path(os.environ['HOME']).resolve() == profile.resolve()
 assert (profile / '.blackbox-dev-isolated-profile').is_file()
-root = profile / ('steer-' + uuid.uuid4().hex[:8]); root.mkdir()
+root = profile / ('steer-' + uuid.uuid4().hex[:8]); root.mkdir(mode=0o700)
 assert len(str(root / 'rpc.sock').encode()) < 100, 'Use a shorter isolated profile path'
 work = pathlib.Path(os.environ['BLACKBOX_DEV_ISOLATION_ROOT']) / ('steer-'+uuid.uuid4().hex[:8]); work.mkdir(parents=True)
 release_model = threading.Event()
@@ -86,6 +86,11 @@ report={'fixtureRoot':str(root),'paidModelCalls':0,'productionMutations':0,'pass
 try:
  deadline=time.monotonic()+10
  while not sock.exists() and time.monotonic()<deadline: time.sleep(.05)
+ report['nativeSocketIsSymlink']=sock.is_symlink()
+ report['nativeSocketResolvedPath']=str(sock.resolve())
+ published_dir=root/'published-control';published_dir.mkdir(mode=0o700)
+ published=published_dir/'app-server-control.sock';published.symlink_to(sock.resolve())
+ report['validatedSocketIsSymlink']=published.is_symlink()
  owner=StdioClient(daemon)
  ownership=json.loads((root/'app-server-control/blackbox-relay.json').read_text())
  assert ownership['desktopPid']==os.getpid() and ownership['relayPid']==daemon.pid
@@ -101,7 +106,7 @@ try:
   target=owner.call('thread/start',{'model':'fixture-model','modelProvider':'fixture','cwd':str(work),'approvalPolicy':'never','sandbox':'read-only','historyMode':history_mode})['thread']['id']
   turn=owner.call('turn/start',{'threadId':target,'input':[{'type':'text','text':'Isolated fixture initial','text_elements':[]}],'clientUserMessageId':str(uuid.uuid4())})['turn']['id']
   time.sleep(.1)
-  (root/'fixture.json').write_text(json.dumps({'threadId':target,'turnId':turn}))
+  (root/'fixture.json').write_text(json.dumps({'threadId':target,'turnId':turn,'controlSocket':str(published)}))
   test_env=dict(os.environ,BLACKBOX_NATIVE_STEER_ROOT=str(root))
   subprocess.run(build+['--','--exact','--ignored','--nocapture'],cwd=repo,env=test_env,check=True)
   ids=json.loads((root/'steered.json').read_text())
@@ -150,6 +155,7 @@ try:
  daemon.terminate();daemon.wait(timeout=10)
  report['signalShutdownWithOpenStdin']=True
  report['desktopCliOptionsPreserved']=True
+ report['productionSocketValidationApplied']=True
  report['passed']=True
 finally:
  release_model.set()

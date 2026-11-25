@@ -32,8 +32,7 @@ impl Control {
         if !desktop.uses_shared_control(root).await? {
             return Ok(None);
         }
-        let path = root.join("app-server-control/app-server-control.sock");
-        check_socket(&path)?;
+        let path = check_socket(&root.join("app-server-control/app-server-control.sock"))?;
         let stream = tokio::time::timeout(Duration::from_secs(3), UnixStream::connect(&path))
             .await
             .map_err(|_| "Codex shared executor connection timed out")?
@@ -198,24 +197,45 @@ fn active_target(turns: &Value) -> Result<Target, String> {
     Ok(Target::Active(id.into()))
 }
 
-fn check_socket(path: &Path) -> Result<(), String> {
+fn check_socket(path: &Path) -> Result<std::path::PathBuf, String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let parent = path.parent().ok_or("Invalid Codex shared executor path")?;
     let dir =
         std::fs::symlink_metadata(parent).map_err(|_| "Codex shared executor is unavailable")?;
-    let socket =
+    let entry =
         std::fs::symlink_metadata(path).map_err(|_| "Codex shared executor is unavailable")?;
     let uid = unsafe { libc::geteuid() };
     if !dir.is_dir()
         || dir.uid() != uid
         || dir.mode() & 0o077 != 0
+        || entry.uid() != uid
+    {
+        return Err("Codex shared executor must be a private, user-owned socket".into());
+    }
+    // Native Codex may publish a symlink here to its private per-user daemon
+    // socket. Validate both ends, then connect to the checked target. The live
+    // Desktop -> relay -> CLI peer check still runs on the connected stream.
+    let resolved = if entry.file_type().is_symlink() {
+        path.canonicalize()
+            .map_err(|_| "Codex shared executor socket link is unavailable")?
+    } else {
+        path.to_path_buf()
+    };
+    let target_parent = resolved.parent().ok_or("Invalid Codex shared executor path")?;
+    let target_dir = std::fs::symlink_metadata(target_parent)
+        .map_err(|_| "Codex shared executor is unavailable")?;
+    let socket = std::fs::symlink_metadata(&resolved)
+        .map_err(|_| "Codex shared executor is unavailable")?;
+    if !target_dir.is_dir()
+        || target_dir.uid() != uid
+        || target_dir.mode() & 0o077 != 0
         || !socket.file_type().is_socket()
         || socket.uid() != uid
         || socket.mode() & 0o077 != 0
     {
         return Err("Codex shared executor must be a private, user-owned socket".into());
     }
-    Ok(())
+    Ok(resolved)
 }
 
 pub(crate) fn has_handoff(db: &Connection, id: &str) -> Result<bool, String> {
@@ -489,6 +509,57 @@ mod tests {
     const THREAD: &str = "10000000-0000-4000-8000-000000000001";
     const SOURCE: &str = "20000000-0000-4000-8000-000000000002";
 
+    #[test]
+    fn private_native_socket_and_its_published_link_are_accepted() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::Builder::new().prefix("bb-").tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.path().join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(check_socket(&socket).unwrap(), socket);
+        let published = dir.path().join("published");
+        symlink(&socket, &published).unwrap();
+        assert_eq!(check_socket(&published).unwrap(), socket.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn published_link_does_not_bypass_socket_or_directory_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::Builder::new().prefix("bb-").tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = target.join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let published = dir.path().join("published");
+        symlink(&socket, &published).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(check_socket(&published).is_err());
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_socket(&published).is_err());
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(check_socket(&published).is_ok());
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_socket(&published).is_err());
+    }
+
+    #[test]
+    fn published_link_requires_an_existing_socket_target() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::Builder::new().prefix("bb-").tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let target = dir.path().join("target");
+        let published = dir.path().join("published");
+        symlink(&target, &published).unwrap();
+        assert!(check_socket(&published).is_err());
+        std::fs::write(&target, b"not a socket").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(check_socket(&published).is_err());
+    }
+
     fn message(db: &mut Connection, thread: &str, key: &str) -> ConversationMessage {
         conversation_messages::enqueue_at(
             db,
@@ -667,7 +738,10 @@ mod tests {
             serde_json::from_slice(&std::fs::read(root.join("fixture.json")).unwrap()).unwrap();
         let thread = fixture["threadId"].as_str().unwrap();
         let turn = fixture["turnId"].as_str().unwrap();
-        let stream = UnixStream::connect(root.join("rpc.sock")).await.unwrap();
+        let published = fixture["controlSocket"].as_str()
+            .map(std::path::PathBuf::from).unwrap_or_else(|| root.join("rpc.sock"));
+        let checked = check_socket(&published).unwrap();
+        let stream = UnixStream::connect(checked).await.unwrap();
         let mut control = Control::handshake(stream, &root).await.unwrap();
         assert_eq!(
             control.state(thread).await.unwrap(),

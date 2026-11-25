@@ -10,7 +10,7 @@ repo = pathlib.Path(__file__).resolve().parent.parent
 profile = pathlib.Path(os.environ['BLACKBOX_DEV_PROFILE_ROOT'])
 assert pathlib.Path(os.environ['HOME']).resolve() == profile.resolve()
 assert (profile / '.blackbox-dev-isolated-profile').is_file()
-root = profile / ('steer-' + uuid.uuid4().hex[:8]); root.mkdir()
+root = profile / ('steer-' + uuid.uuid4().hex[:8]); root.mkdir(mode=0o700)
 assert len(str(root / 'rpc.sock').encode()) < 100, 'Use a shorter isolated profile path'
 work = pathlib.Path(os.environ['BLACKBOX_DEV_ISOLATION_ROOT']) / ('steer-'+uuid.uuid4().hex[:8]); work.mkdir(parents=True)
 release_model = threading.Event()

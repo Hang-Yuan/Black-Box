@@ -39,8 +39,37 @@ struct Owner {
     relay_pid: i32,
     executor_pid: i32,
     relay_executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_image: Option<RelayImage>,
     cli: PathBuf,
     codex_home: PathBuf,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RelayImage {
+    device: u64,
+    inode: u64,
+    sha256: String,
+}
+
+impl RelayImage {
+    fn read(path: &Path) -> Option<Self> {
+        use sha2::{Digest, Sha256};
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+            return None;
+        }
+        Some(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            sha256: format!("{:x}", Sha256::digest(std::fs::read(path).ok()?)),
+        })
+    }
+}
+
+fn same_relay_image(actual: &Path, installed: &Path, identity: Option<&RelayImage>) -> bool {
+    actual == installed || identity.is_some_and(|expected| RelayImage::read(actual).as_ref() == Some(expected))
 }
 
 fn private_file(path: &Path) -> Result<(), String> {
@@ -244,7 +273,8 @@ pub(crate) fn owns_executor(
         && owner.cli == cli
         && owner.relay_executable == exe
         && peer_pid.is_none_or(|pid| pid == owner.executor_pid)
-        && crate::codex_queue::process_executable(owner.relay_pid).as_ref() == Some(&exe)
+        && crate::codex_queue::process_executable(owner.relay_pid)
+            .is_some_and(|actual| same_relay_image(&actual, &exe, owner.relay_image.as_ref()))
         && crate::codex_queue::process_executable(owner.executor_pid).as_deref() == Some(cli)
         && parent(owner.executor_pid) == Some(owner.relay_pid)
         && ancestor(owner.relay_pid, desktop_pid)
@@ -447,7 +477,9 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     .await;
     let result = if let Ok(socket) = connect {
         async {
-        let owner = Owner {version:1, desktop_pid, relay_pid:std::process::id() as i32, executor_pid:child_pid, relay_executable:std::env::current_exe().map_err(|e|e.to_string())?, cli:profile.cli, codex_home:root};
+        let relay_executable = std::env::current_exe().map_err(|e|e.to_string())?;
+        let relay_image = RelayImage::read(&relay_executable);
+        let owner = Owner {version:1, desktop_pid, relay_pid:std::process::id() as i32, executor_pid:child_pid, relay_executable, relay_image, cli:profile.cli, codex_home:root};
         let owner_path = control.join("blackbox-relay.json");
         let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(owner_path).map_err(|e|e.to_string())?;
         std::io::Write::write_all(&mut file, &serde_json::to_vec(&owner).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
@@ -499,6 +531,7 @@ mod tests {
             relay_pid: pid,
             executor_pid: child_pid,
             relay_executable: std::env::current_exe().unwrap(),
+            relay_image: None,
             cli: cli.clone(),
             codex_home: root.clone(),
         };
@@ -520,6 +553,24 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!owns_executor(&root, pid, &cli, Some(child_pid)));
+    }
+
+    #[test]
+    fn retained_relay_requires_the_original_inode_and_bytes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let installed = dir.path().join("installed");
+        let retained = dir.path().join("retained");
+        let copied = dir.path().join("copied");
+        std::fs::write(&installed, b"frozen relay image").unwrap();
+        let identity = RelayImage::read(&installed).unwrap();
+        std::fs::rename(&installed, &retained).unwrap();
+        std::fs::write(&installed, b"new relay image").unwrap();
+        assert!(same_relay_image(&retained, &installed, Some(&identity)));
+        assert!(!same_relay_image(&retained, &installed, None));
+        std::fs::copy(&retained, &copied).unwrap();
+        assert!(!same_relay_image(&copied, &installed, Some(&identity)));
+        std::fs::write(&retained, b"changed relay image").unwrap();
+        assert!(!same_relay_image(&retained, &installed, Some(&identity)));
     }
     #[test]
     fn runtime_arguments_are_preserved_once_and_unknown_additions_rejected() {
