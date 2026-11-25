@@ -120,7 +120,7 @@ impl Desktop {
         }
     }
 
-    fn ensure_running(&self) -> Result<(), String> {
+    pub(crate) fn ensure_running(&self) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         if let Some((pid, executable)) = &self.process {
             if process_executable(*pid).as_ref() != Some(executable) {
@@ -128,6 +128,38 @@ impl Desktop {
             }
         }
         Ok(())
+    }
+
+    /// The desktop must explicitly be using its supported shared daemon.
+    /// An unrelated daemon with the same home is not the desktop's executor.
+    pub(crate) async fn uses_shared_control(&self) -> Result<bool, String> {
+        self.ensure_running()?;
+        let Some((pid, _)) = &self.process else { return Ok(false) };
+        let output = tokio::time::timeout(Duration::from_secs(3),
+            tokio::process::Command::new("/bin/ps")
+                .args(["eww", "-p", &pid.to_string(), "-o", "command="])
+                .stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output())
+            .await.map_err(|_| "Codex process inspection timed out")?
+            .map_err(|_| "Cannot inspect Codex connection mode")?;
+        // Do not log process arguments or environment: they may contain secrets.
+        if !output.status.success() { return Ok(false); }
+        let output = String::from_utf8_lossy(&output.stdout);
+        let values: Vec<_> = output.split_ascii_whitespace().collect();
+        Ok(values.contains(&"CODEX_APP_SERVER_USE_LOCAL_DAEMON=1")
+            && !values.contains(&"CODEX_APP_SERVER_FORCE_CLI=1")
+            && !values.iter().any(|v| v.starts_with("CODEX_CLI_PATH=") && *v != "CODEX_CLI_PATH="))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn verify_control_peer(&self, stream: &tokio::net::UnixStream) -> Result<(), String> {
+        let cred = stream.peer_cred().map_err(|e| e.to_string())?;
+        let executable = cred.pid().and_then(process_executable)
+            .ok_or("Cannot identify Codex shared executor")?;
+        if executable.canonicalize().map_err(|_| "Cannot resolve Codex shared executor")?
+            != self.cli.canonicalize().map_err(|_| "Cannot resolve Codex desktop CLI")? {
+            return Err("Codex shared executor does not match the running desktop CLI".into());
+        }
+        verify_signature(&executable, None).await
     }
 }
 
@@ -397,16 +429,27 @@ fn native_db(root: &Path, prefix: &str) -> Result<Connection, String> {
 }
 
 #[derive(Debug, PartialEq)]
-enum NativeReceipt {
+pub(crate) enum NativeReceipt {
     Accepted(String),
     Pending(String),
     Missing,
 }
 
+/// A legacy-history thread cannot page turns through the public API. This is
+/// only a hint used after a live active-status read; turn/steer's expected ID
+/// remains the executor's mandatory precondition and rejects stale metadata.
+pub(crate) fn active_turn_hint(root: &Path, thread: &str) -> Result<Option<String>, String> {
+    let db = native_db(root, "thread_history")?;
+    let row: Option<(String, String)> = db.query_row(
+        "SELECT turn_id,status FROM thread_turns WHERE thread_id=?1 ORDER BY rollout_ordinal DESC LIMIT 1",
+        [thread], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|e| e.to_string())?;
+    Ok(row.filter(|(id, status)| status == "inProgress" && uuid::Uuid::parse_str(id).is_ok()).map(|(id, _)| id))
+}
+
 /// Older resumed/forked conversations can retain a stale SQLite projection.
 /// Confirm their input against the exact native rollout instead of replaying it.
-/// A receipt mentioned in prose is insufficient: require the bound session,
-/// a queue-triggered native turn, and the entire originally submitted input.
+/// A receipt mentioned in prose is insufficient: require the bound session and
+/// exact input, plus either a native client ID or a queue-triggered native turn.
 fn accepted_in_rollout(
     root: &Path,
     message: &ConversationMessage,
@@ -463,6 +506,7 @@ fn accepted_in_rollout(
         .as_str()
         .ok_or("Missing Codex peer input")?;
     let mut queued_turns = HashSet::new();
+    let mut active_turn = None;
     for (index, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
         // A truncated first/last record cannot establish receipt identity.
         if (start > 0 && index == 0) || line.last() != Some(&b'\n') {
@@ -483,23 +527,39 @@ fn accepted_in_rollout(
         else {
             continue;
         };
-        if timestamp.timestamp_millis() < message.created_at {
-            continue;
-        }
         let payload = &row["payload"];
         if row["type"] == "event_msg"
             && payload["type"] == "task_started"
-            && payload["turn_attribution"]["turn_trigger"] == "queue"
         {
+            active_turn = None;
             if let Some(turn) = payload["turn_id"]
                 .as_str()
                 .filter(|s| uuid::Uuid::parse_str(s).is_ok())
             {
                 if payload["turn_attribution"]["turn_id"] == turn {
-                    queued_turns.insert(turn.to_owned());
+                    active_turn = Some(turn.to_owned());
+                    if payload["turn_attribution"]["turn_trigger"] == "queue"
+                        && timestamp.timestamp_millis() >= message.created_at
+                    {
+                        queued_turns.insert(turn.to_owned());
+                    }
                 }
             }
             continue;
+        }
+        if timestamp.timestamp_millis() < message.created_at {
+            continue;
+        }
+        // Legacy history keeps native steer receipts here without updating the
+        // paginated SQLite projection. Match the entire input and client ID.
+        if row["type"] == "event_msg"
+            && payload["type"] == "user_message"
+            && payload["client_id"] == message.id
+            && payload["message"] == expected
+        {
+            if let Some(turn) = &active_turn {
+                return Ok(Some(turn.clone()));
+            }
         }
         if row["type"] != "response_item"
             || payload["type"] != "message"
@@ -527,7 +587,7 @@ fn accepted_in_rollout(
     Ok(None)
 }
 
-fn observe(root: &Path, message: &ConversationMessage) -> Result<NativeReceipt, String> {
+pub(crate) fn observe(root: &Path, message: &ConversationMessage) -> Result<NativeReceipt, String> {
     let thread = crate::codex_bridge::thread_id(&message.target_id)?;
     let history = native_db(root, "thread_history")?;
     let accepted = || -> Result<Option<String>, String> {
@@ -999,6 +1059,33 @@ mod tests {
             "reply-once"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn legacy_steer_receipt_requires_native_client_id_exact_input_and_bound_turn() {
+        for case in ["valid", "wrong-client", "quoted", "stale", "no-turn", "assistant"] {
+            let (dir, _db, message) = fixture();
+            let (path, mut rows) = native_rollout(dir.path(), &message);
+            rows[1]["timestamp"] = json!(chrono::DateTime::from_timestamp_millis(message.created_at - 1000).unwrap().to_rfc3339());
+            rows[1]["payload"]["turn_attribution"]["turn_trigger"] = Value::Null;
+            let timestamp = rows[2]["timestamp"].clone();
+            rows[2] = json!({"timestamp":timestamp,"type":"event_msg","payload":{
+                "type":"user_message","client_id":message.id,
+                "message":crate::codex_bridge::peer_input(&message)[0]["text"]}});
+            match case {
+                "wrong-client" => rows[2]["payload"]["client_id"] = json!(SOURCE),
+                "quoted" => rows[2]["payload"]["message"] = json!("Quoted peer input"),
+                "stale" => rows[2]["timestamp"] = rows[1]["timestamp"].clone(),
+                "no-turn" => { rows.remove(1); },
+                "assistant" => rows[2]["payload"]["type"] = json!("agent_message"),
+                _ => (),
+            }
+            write_rollout(&path, &rows);
+            let observed = observe(dir.path(), &message).unwrap();
+            assert_eq!(observed, if case == "valid" {
+                NativeReceipt::Accepted("40000000-0000-4000-8000-000000000004".into())
+            } else { NativeReceipt::Missing }, "{case}");
+        }
     }
 
     #[test]

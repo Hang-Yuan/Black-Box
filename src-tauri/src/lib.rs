@@ -6,6 +6,8 @@ mod cli_resumable_update;
 mod client_runtime;
 mod codex_bridge;
 mod codex_creation;
+#[cfg(unix)]
+mod codex_control;
 mod codex_queue;
 mod commands;
 mod compaction_hook;

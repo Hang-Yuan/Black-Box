@@ -1,6 +1,6 @@
 [package]
 name = "blackbox"
-version = "0.14.103"
+version = "0.14.104"
 description = "Black Box - A beautiful GUI for Claude Code"
 authors = ["TinyZ"]
 license = "Apache-2.0"
@@ -51,6 +51,7 @@ tokio = { version = "1", features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 tauri-plugin-autostart = "2.5.1"

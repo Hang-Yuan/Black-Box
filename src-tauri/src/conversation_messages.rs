@@ -56,6 +56,9 @@ pub(crate) fn open_at(path: &Path) -> Result<Connection, String> {
          CREATE TABLE IF NOT EXISTS codex_queue_handoffs (
            message_id TEXT PRIMARY KEY, queue_id TEXT, accepted_turn_id TEXT,
            last_wake_at INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE IF NOT EXISTS codex_control_handoffs (
+           message_id TEXT PRIMARY KEY, stage TEXT NOT NULL,
+           queue_id TEXT, accepted_turn_id TEXT, action TEXT);
          CREATE TABLE IF NOT EXISTS peer_permissions (
            source_id TEXT NOT NULL, target_id TEXT NOT NULL,
            PRIMARY KEY(source_id, target_id));
@@ -290,6 +293,7 @@ pub(crate) fn list_at(db: &Connection) -> Result<Vec<ConversationMessage>, Strin
             "SELECT id,source_id,target_id,text,status,created_at,detail,delivery_mode,delivery_action,in_reply_to FROM peer_messages
          WHERE status IN ('queued','dispatching')
             OR (status='uncertain' AND id IN (SELECT message_id FROM codex_queue_handoffs))
+            OR (status='uncertain' AND id IN (SELECT message_id FROM codex_control_handoffs))
             OR id IN (SELECT id FROM peer_messages ORDER BY created_at DESC,rowid DESC LIMIT 200)
          ORDER BY created_at DESC, rowid DESC",
         )
@@ -382,6 +386,8 @@ pub(crate) fn claim_at(db: &Connection, id: &str) -> Result<bool, String> {
          AND NOT EXISTS(SELECT 1 FROM peer_messages older
            WHERE older.target_id=peer_messages.target_id
              AND (older.status='dispatching' OR
+               (older.status='uncertain' AND older.id IN
+                 (SELECT message_id FROM codex_control_handoffs)) OR
                (older.status='queued' AND older.rowid<peer_messages.rowid
                 AND (peer_messages.delivery_mode='queue' OR older.delivery_mode='steer'))))",
             [id],
@@ -462,7 +468,8 @@ pub(crate) fn recover_interrupted_at(db: &Connection) -> Result<(), String> {
         "UPDATE peer_messages SET status='uncertain',
          detail='Application closed during delivery; check the target transcript before resending.'
          WHERE status='dispatching'
-           AND id NOT IN (SELECT message_id FROM codex_queue_handoffs)",
+           AND id NOT IN (SELECT message_id FROM codex_queue_handoffs)
+           AND id NOT IN (SELECT message_id FROM codex_control_handoffs)",
         [],
     )
     .map_err(|e| e.to_string())?;

@@ -13,6 +13,8 @@ export function conversationDeliveryWait(message: ConversationMessage, zh: boole
     '消息已保存到 Codex；目标空闲后处理，收到接收回执才算已投递', 'Saved in Codex; processed when the recipient is idle. Delivery requires an acceptance receipt.');
   if (detail.startsWith('Codex background wake pending:')) return result('后台唤醒待重试', 'Background wake retrying',
     '消息已保留，将自动重试唤醒目标会话', 'The message is retained; waking the target conversation will retry automatically');
+  if (detail.startsWith('Codex direct delivery:')) return result('等待当前回合接收', 'Waiting for the active turn',
+    '消息已保留，当前回合可接收时自动引导', 'The message is retained and will steer the active turn when it can accept input');
   if (message.status !== 'queued') return null;
   if (detail.includes('needs to be loaded') || detail.includes('needs background resume')) return result('正在恢复目标会话', 'Resuming target conversation',
     '会话恢复后自动继续投递', 'Delivery continues automatically after the conversation resumes');

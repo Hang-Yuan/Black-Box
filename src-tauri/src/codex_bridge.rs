@@ -572,11 +572,28 @@ pub(crate) async fn dispatch_pending(
             if *stop.borrow() {
                 break;
             }
+            if crate::codex_control::has_handoff(&crate::conversation_messages::open()?, &message.id)? {
+                if matches!(message.status.as_str(), "dispatching" | "uncertain") {
+                    if let Ok(desktop) = crate::codex_queue::Desktop::running().await {
+                        // This journal owns the receipt even if the executor is
+                        // offline. Never fall back to re-enqueuing its input.
+                        if let Err(error) = crate::codex_control::deliver(&message, &desktop, stop).await {
+                            crate::codex_control::retain_error(&message, &error)?;
+                        }
+                    }
+                }
+                continue;
+            }
             // A native handoff owns its message across disconnects/restarts.
             // Never send it again through follower IPC, even if the owner is now loaded.
             if crate::codex_queue::has_handoff(&crate::conversation_messages::open()?, &message.id)?
             {
                 if matches!(message.status.as_str(), "dispatching" | "uncertain") {
+                    if let Ok(desktop) = crate::codex_queue::Desktop::running().await {
+                        if crate::codex_control::deliver(&message, &desktop, stop).await == Ok(true) {
+                            continue;
+                        }
+                    }
                     crate::codex_queue::reconcile(&message, stop).await?;
                 }
                 continue;
@@ -596,7 +613,11 @@ pub(crate) async fn dispatch_pending(
                     // original receipt across restarts. A running signed app is
                     // required; never replace the desktop with a model worker.
                     let result = match crate::codex_queue::Desktop::running().await {
-                        Ok(desktop) => crate::codex_queue::submit(&message, &desktop, stop).await,
+                        Ok(desktop) => match crate::codex_control::deliver(&message, &desktop, stop).await {
+                            Ok(true) => Ok(()),
+                            Ok(false) => crate::codex_queue::submit(&message, &desktop, stop).await,
+                            Err(error) => Err(error),
+                        },
                         Err(error) => Err(error),
                     };
                     if let Err(error) = result {
