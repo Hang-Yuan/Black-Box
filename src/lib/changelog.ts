@@ -19,6 +19,21 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.103', date: '2026-11-25',
+    highlights: {
+      zh: [
+        '兼容新版 Codex 的后台消息队列，恢复消息投递和选择项目、模型创建对话',
+        '原待发消息沿用同一回执，重启后自动继续；只有目标实际接收才显示已投递',
+        '新版 Codex 忙碌时消息进入其原生队列，卡片清楚显示等待状态',
+      ],
+      en: [
+        'Restore delivery and project/model chat creation with the current Codex native queue',
+        'Resume pending messages with their original receipts and confirm delivery only after acceptance',
+        'Clearly show queued messages while the recipient is busy on current Codex desktops',
+      ],
+    },
+  },
+  {
     version: '0.14.102', date: '2026-11-17',
     highlights: {
       zh: [

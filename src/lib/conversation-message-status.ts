@@ -9,8 +9,8 @@ export function conversationDeliveryWait(message: ConversationMessage, zh: boole
   });
   if (detail.includes('preparing native handoff')) return result('正在后台投递', 'Delivering in background',
     '正在保存消息并恢复目标会话', 'Saving the message and resuming the target conversation');
-  if (detail.startsWith('Codex background delivery:')) return result('正在后台投递', 'Delivering in background',
-    '消息已交给 Codex，正在等待目标会话确认接收', 'Codex has the queued input; waiting for the target conversation to accept it');
+  if (detail.startsWith('Codex background delivery:')) return result('已进入 Codex 队列', 'Queued in Codex',
+    '消息已保存到 Codex；目标空闲后处理，收到接收回执才算已投递', 'Saved in Codex; processed when the recipient is idle. Delivery requires an acceptance receipt.');
   if (detail.startsWith('Codex background wake pending:')) return result('后台唤醒待重试', 'Background wake retrying',
     '消息已保留，将自动重试唤醒目标会话', 'The message is retained; waking the target conversation will retry automatically');
   if (message.status !== 'queued') return null;

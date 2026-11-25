@@ -147,8 +147,7 @@ async fn connect() -> Result<QueueWriter, String> {
     #[cfg(unix)]
     {
         let root = crate::codex_bridge::home()?;
-        let ipc = crate::codex_bridge::DesktopIpc::connect(&root.join("ipc/ipc.sock")).await?;
-        let desktop = crate::codex_queue::Desktop::locate(&ipc)?;
+        let desktop = crate::codex_queue::connected_desktop(&root).await?;
         QueueWriter::connect_metadata(&desktop.cli, &root, true).await
     }
     #[cfg(not(unix))]

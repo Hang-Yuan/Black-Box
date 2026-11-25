@@ -51,9 +51,9 @@ describe('compact linked conversations', () => {
     const external: ConversationMessage = { ...message, status: 'dispatching', targetId: 'codex:fixture',
       detail: 'Codex background delivery: waiting for native acceptance' };
     expect(conversationLinkState(external, undefined, undefined, true)).toEqual({
-      label: '正在后台投递', preview: '消息已交给 Codex，正在等待目标会话确认接收',
+      label: '已进入 Codex 队列', preview: '消息已保存到 Codex；目标空闲后处理，收到接收回执才算已投递',
     });
-    expect(conversationMessageStatus(external, false)).toBe('Delivering in background');
+    expect(conversationMessageStatus(external, false)).toBe('Queued in Codex');
     expect(conversationMessageStatus({ ...external, detail: 'Codex background wake pending: timeout' }, true)).toBe('后台唤醒待重试');
     expect(conversationLinkState({ ...external, status: 'uncertain' }, undefined, undefined, true).label).toBe('投递结果待核实');
     expect(conversationLinkState({ ...external, status: 'delivered' }, undefined, undefined, true).label).toBe('已投递，等待回复');

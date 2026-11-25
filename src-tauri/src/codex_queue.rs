@@ -1,4 +1,4 @@
-//! Cold-thread delivery through Codex's persistent queue. A short-lived stdio
+//! Delivery through Codex's persistent queue. A short-lived stdio
 //! worker only writes queue metadata; it never resumes a thread or starts a turn.
 //! Execution belongs to the desktop's native background wake handler.
 use crate::conversation_messages::{self, ConversationMessage};
@@ -9,7 +9,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
-const QUEUED: &str = "Codex background delivery: waiting for native acceptance";
+const QUEUED: &str = "Codex background delivery: native queue saved; waiting for the recipient to accept input after its current turn";
 const UNKNOWN: &str =
     "Codex background delivery: acceptance is unconfirmed; input will not be replayed";
 const WAKE_RETRY_SECONDS: i64 = 15;
@@ -17,9 +17,40 @@ const WAKE_RETRY_SECONDS: i64 = 15;
 pub(crate) struct Desktop {
     app: PathBuf,
     pub(crate) cli: PathBuf,
+    process: Option<(i32, PathBuf)>,
 }
 
 impl Desktop {
+    /// New desktops no longer expose the follower IPC socket. Discover the
+    /// running application independently, then use its public CLI queue and
+    /// background wake URL. The app-tools pipe is not a third-party transport.
+    pub(crate) async fn running() -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let candidates = running_desktops()?;
+            if candidates.len() != 1 {
+                return Err(if candidates.is_empty() {
+                    "Codex desktop is not available".into()
+                } else {
+                    "Multiple Codex desktops are running; select one before delivery".into()
+                });
+            }
+            let (pid, executable) = candidates.into_iter().next().unwrap();
+            let mut desktop = Self::for_executable(&executable)?;
+            // Bind to the vendor and exact running bundle, including relocated
+            // installations. Never pick an arbitrary `codex` from PATH.
+            verify_signature(&desktop.app, Some("com.openai.codex")).await?;
+            verify_signature(&desktop.cli, None).await?;
+            desktop.process = Some((pid, executable));
+            desktop.ensure_running()?;
+            Ok(desktop)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err("Unsupported Codex background wake platform".into())
+        }
+    }
+
     #[cfg(unix)]
     pub(crate) fn locate(ipc: &crate::codex_bridge::DesktopIpc) -> Result<Self, String> {
         #[cfg(target_os = "macos")]
@@ -49,6 +80,7 @@ impl Desktop {
                     return Ok(Self {
                         app: app.to_path_buf(),
                         cli,
+                        process: None,
                     });
                 }
             }
@@ -58,6 +90,12 @@ impl Desktop {
 
     async fn wake(&self, thread: &str) -> Result<(), String> {
         uuid::Uuid::parse_str(thread).map_err(|_| "Invalid Codex wake UUID")?;
+        if std::env::var_os("BLACKBOX_DEV_PROFILE_ROOT").is_some() {
+            return Err(
+                "Production Codex wake is disabled in isolated development profiles".into(),
+            );
+        }
+        self.ensure_running()?;
         // This native route resumes queued work without navigating to the thread
         // or bringing a window forward. No AppleScript or UI automation is used.
         let result = tokio::time::timeout(
@@ -81,6 +119,95 @@ impl Desktop {
             Err("Codex background wake failed; native queue retained".into())
         }
     }
+
+    fn ensure_running(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if let Some((pid, executable)) = &self.process {
+            if process_executable(*pid).as_ref() != Some(executable) {
+                return Err("Codex desktop is not available; native queue retained".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn process_executable(pid: i32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as i32;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if read != size || info.pbi_uid != unsafe { libc::geteuid() } {
+        return None;
+    }
+    let mut bytes = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let count = unsafe { libc::proc_pidpath(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
+    if count <= 0 {
+        return None;
+    }
+    bytes.truncate(bytes.iter().position(|b| *b == 0).unwrap_or(count as usize));
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+#[cfg(target_os = "macos")]
+fn running_desktops() -> Result<Vec<(i32, PathBuf)>, String> {
+    use cocoa::base::{id, nil};
+    use cocoa::foundation::{NSAutoreleasePool, NSString};
+    use objc::{class, msg_send, sel, sel_impl};
+    // NSRunningApplication is a read-only process inventory; it neither opens
+    // the app nor navigates the user's window.
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let bundle = NSString::alloc(nil).init_str("com.openai.codex");
+        let apps: id = msg_send![class!(NSRunningApplication), runningApplicationsWithBundleIdentifier: bundle];
+        let count: usize = msg_send![apps, count];
+        let mut result = Vec::new();
+        for i in 0..count {
+            let app: id = msg_send![apps, objectAtIndex: i];
+            let pid: i32 = msg_send![app, processIdentifier];
+            if let Some(path) = process_executable(pid) {
+                result.push((pid, path));
+            }
+        }
+        let _: () = msg_send![bundle, release];
+        pool.drain();
+        Ok(result)
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn verify_signature(path: &Path, identifier: Option<&str>) -> Result<(), String> {
+    let mut requirement =
+        "=anchor apple generic and certificate leaf[subject.OU] = \"2DC432GLL2\"".to_owned();
+    if let Some(identifier) = identifier {
+        requirement.push_str(&format!(" and identifier \"{identifier}\""));
+    }
+    let status = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict", "-R", &requirement])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .map_err(|_| "Codex signature verification timed out")?
+    .map_err(|_| "Cannot verify Codex application identity")?;
+    if !status.success() {
+        return Err("Codex application identity could not be verified; delivery retained".into());
+    }
+    Ok(())
 }
 
 pub(crate) struct QueueWriter {
@@ -529,29 +656,37 @@ pub(crate) async fn reconcile(
     if !waiting || *stop.borrow() {
         return Ok(());
     }
-    // Require a live, authenticated desktop socket before invoking its wake
-    // route. Offline messages remain durable; the bridge never launches the app.
-    let ipc = match crate::codex_bridge::DesktopIpc::connect(&root.join("ipc/ipc.sock")).await {
-        Ok(ipc) => ipc,
-        Err(_) => return Ok(()),
-    };
-    if *stop.borrow()
-        || !reserve_wake(
-            &conversation_messages::open()?,
-            &message.id,
-            chrono::Utc::now().timestamp(),
-        )?
-    {
+    if !reserve_wake(
+        &conversation_messages::open()?,
+        &message.id,
+        chrono::Utc::now().timestamp(),
+    )? {
         return Ok(());
     }
-    let result = match Desktop::locate(&ipc) {
-        Ok(desktop) => {
-            desktop
-                .wake(crate::codex_bridge::thread_id(&message.target_id)?)
-                .await
+    // New desktops have no follower socket. The running signed application's
+    // identity is sufficient for the independent native queue/wake transport.
+    // Offline messages remain durable; discovery never launches the app.
+    let desktop = match connected_desktop(&root).await {
+        Ok(desktop) => desktop,
+        Err(error) => {
+            conversation_messages::open()?
+                .execute(
+                    "UPDATE peer_messages SET detail=?2 WHERE id=?1 AND status='dispatching'",
+                    params![
+                        message.id,
+                        format!("Codex background wake pending: {error}")
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok(());
         }
-        Err(error) => Err(error),
     };
+    if *stop.borrow() {
+        return Ok(());
+    }
+    let result = desktop
+        .wake(crate::codex_bridge::thread_id(&message.target_id)?)
+        .await;
     if let Err(error) = result {
         conversation_messages::open()?
             .execute(
@@ -567,12 +702,20 @@ pub(crate) async fn reconcile(
 }
 
 #[cfg(unix)]
+pub(crate) async fn connected_desktop(root: &Path) -> Result<Desktop, String> {
+    match crate::codex_bridge::DesktopIpc::connect(&root.join("ipc/ipc.sock")).await {
+        Ok(ipc) => Desktop::locate(&ipc),
+        Err(_) => Desktop::running().await,
+    }
+}
+
+#[cfg(unix)]
 pub(crate) async fn submit(
     message: &ConversationMessage,
-    ipc: &crate::codex_bridge::DesktopIpc,
+    desktop: &Desktop,
     stop: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let desktop = Desktop::locate(ipc)?;
+    desktop.ensure_running()?;
     let root = crate::codex_bridge::home()?;
     let thread = crate::codex_bridge::thread_id(&message.target_id)?;
     let mut writer = QueueWriter::connect(&desktop.cli, &root, thread).await?;
@@ -609,6 +752,52 @@ pub(crate) async fn submit(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "explicit read-only installed desktop probe; no queue writes or wake"]
+    async fn live_read_only_native_desktop() {
+        let thread = std::env::var("BLACKBOX_CODEX_READONLY_PROBE_THREAD").unwrap();
+        uuid::Uuid::parse_str(&thread).unwrap();
+        let desktop = Desktop::running().await.unwrap();
+        let mut writer =
+            QueueWriter::connect(&desktop.cli, &crate::codex_bridge::home().unwrap(), &thread)
+                .await
+                .unwrap();
+        let listed = writer
+            .request("thread/queue/list", json!({"threadId":thread,"limit":1}))
+            .await
+            .unwrap();
+        assert!(listed["data"].is_array());
+        writer.close().await;
+        println!(
+            "{}",
+            json!({"app":desktop.app,"cli":desktop.cli,"pid":desktop.process.as_ref().map(|p|p.0),"signatureVerified":true,"queueReadSupported":true,"queueWrites":0,"wakeCalls":0})
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn unsigned_cli_is_rejected_before_native_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("codex");
+        std::fs::write(&cli, b"not a signed Codex executable").unwrap();
+        assert!(verify_signature(&cli, None).await.is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stopped_or_replaced_desktop_cannot_be_woken() {
+        let desktop = Desktop {
+            app: "/fixture/Codex.app".into(),
+            cli: "/fixture/codex".into(),
+            process: Some((
+                std::process::id() as i32,
+                "/fixture/different-executable".into(),
+            )),
+        };
+        assert!(desktop.ensure_running().is_err());
+    }
+
     #[test]
     fn creation_worker_cannot_execute_or_queue_input_while_it_owns_a_draft() {
         for method in [

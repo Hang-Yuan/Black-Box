@@ -590,15 +590,29 @@ pub(crate) async fn dispatch_pending(
             }
             let mut ipc = match DesktopIpc::connect(&home()?.join("ipc/ipc.sock")).await {
                 Ok(ipc) => ipc,
-                Err(error) => {
-                    crate::conversation_messages::note_queued(&message.id, &error)?;
-                    break;
+                Err(_) => {
+                    // Codex 26.1120+ removed follower IPC. Its native queue and
+                    // wake route are independent of that socket and retain the
+                    // original receipt across restarts. A running signed app is
+                    // required; never replace the desktop with a model worker.
+                    let result = match crate::codex_queue::Desktop::running().await {
+                        Ok(desktop) => crate::codex_queue::submit(&message, &desktop, stop).await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
+                        crate::conversation_messages::note_queued(&message.id, &error)?;
+                    }
+                    continue;
                 }
             };
             let (owner, state) = match ipc.snapshot(thread_id(&message.target_id)?).await {
                 Ok(value) => value,
                 Err(error) if error == NO_LOADED_OWNER => {
-                    if let Err(error) = crate::codex_queue::submit(&message, &ipc, stop).await {
+                    let result = match crate::codex_queue::Desktop::locate(&ipc) {
+                        Ok(desktop) => crate::codex_queue::submit(&message, &desktop, stop).await,
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = result {
                         crate::conversation_messages::note_queued(&message.id, &error)?;
                     }
                     continue;
