@@ -1,4 +1,4 @@
-import { memo, useState, useCallback, type ReactNode } from 'react';
+import { memo, useState, useCallback, useMemo, type ReactNode } from 'react';
 import { type ChatMessage, type MessageAttachment } from '../../stores/chatStore';
 import { useFileStore } from '../../stores/fileStore';
 import { useSettingsStore } from '../../stores/settingsStore';
@@ -19,6 +19,8 @@ import { isOpenInteraction } from '../../lib/interaction-state';
 import { useSessionStore } from '../../stores/sessionStore';
 import { useConversationToolsStore } from '../../stores/conversationToolsStore';
 import { bridge } from '../../lib/tauri-bridge';
+import { splitPeerMessageContent, type PeerMessagePart } from '../../lib/peer-message-content';
+import { parseUserMessageContent } from '../../lib/user-message-content';
 import {
   sanitizeAssistantTextForDisplay,
   sanitizeToolResultForDisplay,
@@ -157,17 +159,57 @@ function renderUserContent(text: string): ReactNode {
 }
 
 function UserMsg({ message, deliveryLabel }: Props) {
+  const content = safeContent(message.content);
+  const parts = useMemo(() => splitPeerMessageContent(content), [content]);
+  if (!parts.some((part) => part.kind === 'peer')) return <HumanUserMsg message={message} deliveryLabel={deliveryLabel} />;
+  const lastHumanIndex = parts.reduce((last, part, index) => part.kind === 'user' ? index : last, -1);
+  return <div className="space-y-3">
+    {parts.map((part, index) => {
+      if (part.kind === 'peer') return <PeerMsg key={`peer-${part.receiptId}-${index}`} peer={part} bodyId={`peer-body-${message.id}-${index}`} />;
+      const human = parseUserMessageContent(part.content);
+      return <HumanUserMsg key={`user-${index}`} message={{ ...message, content: human.content,
+        attachments: human.attachments ?? (index === lastHumanIndex ? message.attachments : undefined),
+        isSteer: index === lastHumanIndex && message.isSteer,
+      }} deliveryLabel={index === lastHumanIndex ? deliveryLabel : undefined} />;
+    })}
+    {lastHumanIndex < 0 && !!message.attachments?.length && <HumanUserMsg message={{ ...message, content: '' }} deliveryLabel={deliveryLabel} />}
+  </div>;
+}
+
+function PeerMsg({ peer, bodyId }: { peer: PeerMessagePart; bodyId: string }) {
+  const t = useT();
+  const [expanded, setExpanded] = useState(false);
+  const codexTitle = useConversationToolsStore((s) => s.codexConversations.find((c) => c.id === peer.sourceId)?.title);
+  const [peerOpenError, setPeerOpenError] = useState('');
+  const peerTitle = useSessionStore((s) => s.customPreviews[peer.sourceId]
+    || s.sessions.find((session) => session.id === peer.sourceId)?.preview || peer.sourceId);
+  const preview = peer.content.replace(/\s+/g, ' ').trim();
+  return <div data-testid="peer-message" className="rounded-lg border border-border-subtle bg-bg-secondary px-4 py-3 text-sm min-w-0">
+    {peerOpenError && <p role="alert" className="text-xs text-red-500">{peerOpenError}</p>}
+    <div className="flex items-center justify-between gap-3">
+      <button className="min-w-0 truncate text-xs text-accent hover:underline" title={peerTitle}
+        onClick={() => {
+          if (peer.sourceId.startsWith('codex:')) void bridge.openCodexConversation(peer.sourceId).catch((e) => setPeerOpenError(String(e)));
+          else useSessionStore.getState().setSelectedSession(peer.sourceId);
+        }}>↗ {t('msg.peerSource')} {codexTitle ? `Codex · ${codexTitle}` : peerTitle}</button>
+      <button type="button" data-testid="peer-message-toggle" aria-expanded={expanded}
+        aria-controls={bodyId} onClick={() => setExpanded(!expanded)}
+        className="shrink-0 text-xs text-text-secondary hover:text-text-primary">
+        <span aria-hidden>{expanded ? '▾' : '▸'}</span> {t(expanded ? 'msg.collapseMessage' : 'msg.expandMessage')}
+      </button>
+    </div>
+    {expanded
+      ? <div id={bodyId} className="mt-2 max-h-[60vh] overflow-y-auto whitespace-pre-wrap break-words text-text-primary">{peer.content}</div>
+      : <p className="mt-1.5 line-clamp-2 break-words text-xs text-text-tertiary">{preview.slice(0, 160)}{preview.length > 160 ? '…' : ''}</p>}
+  </div>;
+}
+
+function HumanUserMsg({ message, deliveryLabel }: Props) {
   const t = useT();
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const attachments = message.attachments;
   const content = safeContent(message.content);
-  const peer = content.match(/^\[Black Box conversation message\]\nSource conversation: ((?:codex:)?[0-9a-f-]{36})\nMessage receipt: ([0-9a-f-]{36})\n[^\n]*\n\n([\s\S]*)$/i);
-  const codexTitle = useConversationToolsStore((s) => peer ? s.codexConversations.find((c) => c.id === peer[1])?.title : undefined);
-  const [peerOpenError, setPeerOpenError] = useState('');
-  const peerTitle = useSessionStore((s) => peer
-    ? s.customPreviews[peer[1]] || s.sessions.find((session) => session.id === peer[1])?.preview || peer[1]
-    : '');
   const lines = content.split('\n');
   const isLong = lines.length > USER_MSG_COLLAPSE_LINES || content.length > 600;
   const displayContent = (!expanded && isLong)
@@ -181,30 +223,8 @@ function UserMsg({ message, deliveryLabel }: Props) {
     });
   }, [content]);
 
-  if (peer) {
-    const preview = peer[3].replace(/\s+/g, ' ').trim();
-    return <div data-testid="peer-message" className="rounded-lg border border-border-subtle bg-bg-secondary px-4 py-3 text-sm min-w-0">
-      {peerOpenError && <p role="alert" className="text-xs text-red-500">{peerOpenError}</p>}
-      <div className="flex items-center justify-between gap-3">
-        <button className="min-w-0 truncate text-xs text-accent hover:underline" title={peerTitle}
-          onClick={() => {
-            if (peer[1].startsWith('codex:')) void bridge.openCodexConversation(peer[1]).catch((e) => setPeerOpenError(String(e)));
-            else useSessionStore.getState().setSelectedSession(peer[1]);
-          }}>↗ {t('msg.peerSource')} {codexTitle ? `Codex · ${codexTitle}` : peerTitle}</button>
-        <button type="button" data-testid="peer-message-toggle" aria-expanded={expanded}
-          aria-controls={`peer-body-${message.id}`} onClick={() => setExpanded(!expanded)}
-          className="shrink-0 text-xs text-text-secondary hover:text-text-primary">
-          <span aria-hidden>{expanded ? '▾' : '▸'}</span> {t(expanded ? 'msg.collapseMessage' : 'msg.expandMessage')}
-        </button>
-      </div>
-      {expanded
-        ? <div id={`peer-body-${message.id}`} className="mt-2 max-h-[60vh] overflow-y-auto whitespace-pre-wrap break-words text-text-primary">{peer[3]}</div>
-        : <p className="mt-1.5 line-clamp-2 break-words text-xs text-text-tertiary">{preview.slice(0, 160)}{preview.length > 160 ? '…' : ''}</p>}
-    </div>;
-  }
-
   return (
-    <div className="flex justify-end gap-3 group/user relative">
+    <div data-testid="user-message" className="flex justify-end gap-3 group/user relative">
       {/* Copy button — visible on hover */}
       <button
         onClick={handleCopy}
