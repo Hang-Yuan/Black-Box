@@ -19,6 +19,23 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.108', date: '2026-11-29',
+    highlights: {
+      zh: [
+        '排程名称与产出对话名称支持模型自动生成、手动固定和日期格式',
+        '产出任务组可手动指定，或交给模型选择；没有合适的组时可允许自动新建',
+        '支持每次新建对话，或每天持续使用同一对话，保留每次执行记录',
+        '修复历史排程对话的指令标签标题，保留侧栏手动改名和归组',
+      ],
+      en: [
+        'Automatic or fixed schedule and conversation names, including date templates',
+        'Choose a task group or let the model select one and optionally create a group',
+        'Start a new conversation each run or reuse one conversation with separate run records',
+        'Repair command-tag titles while preserving manual sidebar names and grouping',
+      ],
+    },
+  },
+  {
     version: '0.14.106', date: '2026-11-26',
     highlights: {
       zh: ['修复 Codex 转接器已启动时，来信仍因原生连接地址兼容检查停在队列的问题'],

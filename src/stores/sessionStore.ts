@@ -239,7 +239,7 @@ export const useSessionStore = create<SessionState>()((set, get) => ({
     saveCustomPreviewsLocal(updated);
     set({ customPreviews: updated });
     // Persist to disk via backend (fire-and-forget)
-    bridge.saveCustomPreviews(updated).catch(() => {});
+    bridge.renameSessionTitle(sessionId, name).catch((error) => console.error('[BLACKBOX] Title save failed:', error));
   },
 
   getDisplayName: (session) => {

@@ -6516,6 +6516,13 @@ fn search_session_file(path: &std::path::Path, query_lower: &str) -> Option<serd
 
 /// Extract preview (first user message) and cwd from a session .jsonl file.
 /// Returns (preview, cwd) — cwd may be empty if not found.
+fn readable_session_preview(text: &str) -> String {
+    if let Some(command) = text.strip_prefix("<command-message>").and_then(|s| s.split_once("</command-message>").map(|(v, _)| v)) {
+        return command.trim().chars().take(80).collect();
+    }
+    text.chars().take(120).collect()
+}
+
 fn extract_session_info(path: &std::path::Path) -> (String, String) {
     use std::io::BufRead;
     let file = match std::fs::File::open(path) {
@@ -6564,7 +6571,7 @@ fn extract_session_info(path: &std::path::Path) -> (String, String) {
                     if let Some(text) = block["text"].as_str() {
                         let trimmed = text.trim();
                         if !trimmed.is_empty() {
-                            preview = trimmed.chars().take(120).collect();
+                            preview = readable_session_preview(trimmed);
                             break;
                         }
                     }
@@ -6577,7 +6584,7 @@ fn extract_session_info(path: &std::path::Path) -> (String, String) {
                                 if let Some(text) = inner_block["text"].as_str() {
                                     let trimmed = text.trim();
                                     if !trimmed.is_empty() {
-                                        preview = trimmed.chars().take(120).collect();
+                                        preview = readable_session_preview(trimmed);
                                         break;
                                     }
                                 }
@@ -6589,7 +6596,7 @@ fn extract_session_info(path: &std::path::Path) -> (String, String) {
                         if let Some(text) = block["content"].as_str() {
                             let trimmed = text.trim();
                             if !trimmed.is_empty() {
-                                preview = trimmed.chars().take(120).collect();
+                                preview = readable_session_preview(trimmed);
                                 break;
                             }
                         }
@@ -6601,7 +6608,7 @@ fn extract_session_info(path: &std::path::Path) -> (String, String) {
                 if let Some(text) = json["message"]["content"].as_str() {
                     let trimmed = text.trim();
                     if !trimmed.is_empty() {
-                        preview = trimmed.chars().take(120).collect();
+                        preview = readable_session_preview(trimmed);
                     }
                 }
             }
@@ -13766,7 +13773,7 @@ pub fn run() {
             // Persistent scheduled tasks are hosted by the desktop process.
             // Definitions survive restarts in ~/.blackbox/automations and are
             // reconciled into SQLite before each scheduler tick.
-            automations::start_scheduler();
+            automations::start_scheduler(app.handle().clone());
             if let Err(error) = automations::install_bundled_skills(app.handle()) {
                 eprintln!("[BLACKBOX AUTOMATIONS] bundled skill install skipped: {error}");
             }
@@ -14016,6 +14023,7 @@ pub fn run() {
             open_terminal_login,
             load_custom_previews,
             save_custom_previews,
+            session_metadata::rename_session_title,
             load_conversation_runtime_preferences,
             save_conversation_runtime_preferences,
             load_pinned_sessions,
@@ -14030,6 +14038,9 @@ pub fn run() {
             load_plans,
             save_plans,
             generate_session_title,
+            automations::presentation::suggest_automation_presentation,
+            automations::presentation::save_automation_presentation,
+            automations::presentation::repair_automation_titles,
             conversation_handoff::generate_conversation_handoff,
             conversation_handoff::cancel_conversation_handoff,
             conversation_handoff::validate_conversation_handoff,

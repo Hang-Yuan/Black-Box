@@ -6,6 +6,10 @@ let groupSaveQueue: Promise<void> = Promise.resolve();
 let hydrating = false;
 let revision = 0;
 
+export async function flushGroupPersistence(): Promise<void> {
+  await groupSaveQueue;
+}
+
 function hydrate(groups: SessionGroup[]) {
   hydrating = true;
   try { useGroupStore.setState({ groups }); }

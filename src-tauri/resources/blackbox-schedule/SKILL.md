@@ -1,6 +1,6 @@
 ---
 name: blackbox-schedule
-description: Create, update, inspect, pause, resume, or delete persistent Blackbox scheduled tasks. Use when the user asks Blackbox to schedule work, run something later or repeatedly, set a reminder, monitor something, continue the current conversation later, or manage an existing automation. Prefer heartbeat for returning to the current conversation and cron for independent project runs.
+description: Create, update, inspect, pause, resume, or delete persistent Blackbox scheduled tasks, including conversation naming, grouping, and reuse. Use for scheduled work, reminders, recurring work, or continuing a conversation later.
 ---
 
 # Blackbox scheduled tasks
@@ -8,14 +8,16 @@ description: Create, update, inspect, pause, resume, or delete persistent Blackb
 Use `scripts/automation_cli.py` for every task mutation. Never edit
 `~/.blackbox/automations/*/automation.toml` or SQLite directly.
 
-## Choose the task kind
+## Choose the conversation
 
-- Use `heartbeat` when work should return to this conversation, especially for
-  short follow-up loops, reminders, polling, or “continue this later.” The CLI
-  obtains the current session from `BLACKBOX_SESSION_ID` when `target_thread_id`
-  is omitted.
-- Use `cron` when every run should be independent and appear as a separate
-  Scheduled result. Bind it to exactly one project directory.
+Use `cron`, bound to one project directory. Set
+`presentation.conversation_mode` to `new` for a new conversation each time or
+`reuse` for a continuous conversation. For `reuse`, set `target_thread_id` to
+an existing conversation UUID (use `BLACKBOX_SESSION_ID` for this conversation),
+or leave it null to create once on the first run. Reuse requires `local`
+execution. Every run retains its own execution record and completion checks.
+Legacy `heartbeat` definitions remain supported; preserve them when unrelated
+fields are changed.
 
 Every trigger creates or resumes an ordinary durable Blackbox conversation and
 sends the saved prompt into it. The run inherits the user's explicit Default
@@ -36,6 +38,15 @@ API key, or other credential binding.
   "id": "",
   "kind": "cron",
   "name": "Short task name",
+  "presentation": {
+    "name_mode": "auto",
+    "title_mode": "auto",
+    "title_template": "{name} · {date}",
+    "group_mode": "auto",
+    "group_id": null,
+    "allow_group_creation": true,
+    "conversation_mode": "new"
+  },
   "prompt": "Durable instructions for every run, including what to report and when to stop.",
   "status": "ACTIVE",
   "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0;BYSECOND=0",
@@ -70,8 +81,19 @@ API key, or other credential binding.
   empty. If the write inventory is unclear, stop and ask instead of saving an
   ACTIVE task that will fail inside the sandbox.
 
-For heartbeat, set `target` to null and `cwds` to the current working directory;
-omit `target_thread_id` when the current Blackbox session is the target.
+Use `name_mode: fixed` when the user supplies a name to keep. With `auto`, the
+model refreshes a short name from task instructions at execution time; a
+readable fallback is used when the naming model is unavailable. The model
+preview can be requested using `presentation <id>` without running the task.
+
+Use `title_mode: fixed` and `title_template` for a literal conversation title
+or a format with `{name}`, `{date}`, and `{time}`. Use `auto` for model naming.
+For groups, `fixed` requires the exact group UUID in the same project; `auto`
+lets the model choose an existing group, with new group creation controlled by
+`allow_group_creation`; `none` leaves new conversations ungrouped. Discover
+group IDs through the conversation tools; never invent them. Equal new group
+names in the same project reuse the existing group. Manual sidebar renames
+and group moves take priority on subsequent runs.
 
 3. Run:
 

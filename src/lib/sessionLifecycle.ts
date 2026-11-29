@@ -330,6 +330,21 @@ function isWarmSessionProtected(tab: TabSession): boolean {
   return isSessionBusy(tab.sessionStatus) || tab.activityStatus.phase === 'awaiting';
 }
 
+/** Release only a settled warm process so the scheduler can own its UUID. */
+export async function releaseIdleSessionForAutomation(sessionId: string): Promise<boolean> {
+  const sessions = useSessionStore.getState();
+  const tabId = sessions.sessions.find((s) => s.id === sessionId || s.cliResumeId === sessionId)?.id || sessionId;
+  const tab = useChatStore.getState().getTab(tabId);
+  const stdinId = tab?.sessionMeta.stdinId;
+  if (!tab || !stdinId || isWarmSessionProtected(tab) || warmReapInFlight.has(stdinId)) return false;
+  warmReapInFlight.add(stdinId);
+  try {
+    // teardownSession marks the tab stopping synchronously, before awaiting exit.
+    await teardownSession(stdinId, tabId, 'idle-timeout');
+    return true;
+  } finally { warmReapInFlight.delete(stdinId); }
+}
+
 function hasSubmittedUserTurn(tab: TabSession): boolean {
   return tab.messages.some((message) => message.role === 'user');
 }

@@ -365,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "blackbox"
-version = "0.14.107"
+version = "0.14.108"
 dependencies = [
  "async-stream",
  "axum",

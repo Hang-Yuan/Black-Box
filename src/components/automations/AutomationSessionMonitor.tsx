@@ -1,4 +1,6 @@
 import { useEffect } from 'react';
+import { listen } from '@tauri-apps/api/event';
+import { releaseIdleSessionForAutomation } from '../../lib/sessionLifecycle';
 import { bridge, type ActiveAutomationSession } from '../../lib/tauri-bridge';
 import { parseSessionMessages } from '../../lib/session-loader';
 import { useAgentStore } from '../../stores/agentStore';
@@ -92,6 +94,15 @@ async function syncSelectedAutomationTranscript(
  * JSONL and blocks a second --resume process from racing the same session.
  */
 export function AutomationSessionMonitor() {
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<{ sessionId: string }>('automation-waiting-session', ({ payload }) => {
+      if (!disposed) void releaseIdleSessionForAutomation(payload.sessionId).catch((error) => console.warn('[BLACKBOX] Scheduled conversation waiting:', error));
+    }).then((fn) => { if (disposed) fn(); else unlisten = fn; })
+      .catch((error) => console.warn('[BLACKBOX] Scheduled conversation listener:', error));
+    return () => { disposed = true; unlisten?.(); };
+  }, []);
   useEffect(() => {
     let cancelled = false;
     let polling = false;

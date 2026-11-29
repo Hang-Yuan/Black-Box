@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const bridgeMock = vi.hoisted(() => ({
   saveCustomPreviews: vi.fn(async () => undefined),
+  renameSessionTitle: vi.fn(async () => undefined),
   savePlans: vi.fn(async () => undefined),
   saveForkLineage: vi.fn(async () => undefined),
   loadWorkflowRuns: vi.fn(async () => ({})),

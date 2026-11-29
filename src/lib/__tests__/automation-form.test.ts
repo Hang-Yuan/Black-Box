@@ -3,9 +3,34 @@ import {
   createAutomationDraft,
   isAutomationDraftComplete,
   prepareAutomationDefinitionForSave,
+  automationPresentation,
+  automationWorkspaceKey,
 } from '../automation-form';
 
 describe('scheduled-task form contract', () => {
+  it('supports automatic naming without a typed name and explicit fixed choices', () => {
+    const draft = { ...createAutomationDraft('/tmp/project', null), prompt: '每天整理进展' };
+    expect(isAutomationDraftComplete(draft)).toBe(true);
+    const p = automationPresentation(draft);
+    expect(p.name_mode).toBe('auto');
+    expect(p.group_mode).toBe('auto');
+    expect(isAutomationDraftComplete({ ...draft, presentation: { ...p, name_mode: 'fixed' } })).toBe(false);
+    expect(isAutomationDraftComplete({ ...draft, presentation: { ...p, group_mode: 'fixed' } })).toBe(false);
+    expect(isAutomationDraftComplete({ ...draft, presentation: { ...p, title_mode: 'fixed', title_template: ' ' } })).toBe(false);
+  });
+
+  it('keeps cron completion receipts while reusing an existing or first-created conversation', () => {
+    const draft = createAutomationDraft('/tmp/project', 'saved-thread');
+    draft.presentation = { ...automationPresentation(draft), conversation_mode: 'reuse' };
+    const saved = prepareAutomationDefinitionForSave(draft, draft.rrule);
+    expect(saved.kind).toBe('cron');
+    expect(saved.execution_environment).toBe('local');
+    expect(saved.target_thread_id).toBe('saved-thread');
+    expect(prepareAutomationDefinitionForSave({ ...draft, target_thread_id: null }, draft.rrule).target_thread_id).toBeNull();
+    expect(automationPresentation({ ...draft, presentation: undefined, kind: 'heartbeat' }).conversation_mode).toBe('reuse');
+    expect(automationWorkspaceKey('/Users/alex/work')).toBe('~/work');
+    expect(automationWorkspaceKey('/home/alex/work')).toBe('~/work');
+  });
   it('prefills project context while inheriting the user system defaults', () => {
     const draft = createAutomationDraft('/tmp/project', 'thread-123', 42);
 

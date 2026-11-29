@@ -57,6 +57,7 @@ vi.mock('../stores/sessionStore', () => ({
       getTabForStdin: mockGetTabForStdin,
       fetchSessions: mockFetchSessions,
       stdinToTab: mockStdinToTab,
+      sessions: [],
     }),
   },
 }));
@@ -120,6 +121,7 @@ import {
   getRecentlyFinalizedStdin,
   planCliUpdateSessions,
   sweepWarmBackendProcesses,
+  releaseIdleSessionForAutomation,
   PREWARM_IDLE_TIMEOUT_MS,
   WARM_SESSION_IDLE_TIMEOUT_MS,
   __sessionLifecycleTesting,
@@ -505,6 +507,21 @@ describe('warm backend process reaper', () => {
     expect(result.stoppedIds).toEqual(['desk-prewarm']);
     expect(mockGracefulStopSession).toHaveBeenCalledWith('desk-prewarm');
     clearFinalized('desk-prewarm');
+  });
+
+  it('lets a schedule take over an idle warm conversation without losing its identity', async () => {
+    mockGetTab.mockReturnValue(warmTab('desk-scheduled', true));
+    expect(await releaseIdleSessionForAutomation('conversation-uuid')).toBe(true);
+    expect(mockGracefulStopSession).toHaveBeenCalledWith('desk-scheduled');
+    clearFinalized('desk-scheduled');
+  });
+
+  it('keeps active turns and pending questions alive while a schedule waits', async () => {
+    mockGetTab.mockReturnValue(warmTab('desk-busy', true, 'running', 'thinking'));
+    expect(await releaseIdleSessionForAutomation('conversation-uuid')).toBe(false);
+    mockGetTab.mockReturnValue(warmTab('desk-awaiting', true, 'completed', 'awaiting'));
+    expect(await releaseIdleSessionForAutomation('conversation-uuid')).toBe(false);
+    expect(mockGracefulStopSession).not.toHaveBeenCalled();
   });
 
   it('keeps a used conversation for four hours', async () => {

@@ -1,4 +1,18 @@
-import type { AutomationDefinition } from './tauri-bridge';
+import type { AutomationDefinition, AutomationPresentation } from './tauri-bridge';
+
+export function automationPresentation(draft: AutomationDefinition): AutomationPresentation {
+  return {
+    name_mode: 'fixed', title_mode: 'auto', title_template: '{name} · {date}',
+    group_mode: 'none', group_id: null, allow_group_creation: true,
+    conversation_mode: draft.kind === 'heartbeat' ? 'reuse' : 'new',
+    ...draft.presentation,
+  };
+}
+
+export function automationWorkspaceKey(path: string): string {
+  return path.replace(/^\/(?:Users|home)\/[^/]+(?=\/)/, '~')
+    .replace(/^[A-Za-z]:[/\\]Users[/\\][^/\\]+(?=[/\\])/i, '~');
+}
 
 /** Build a new scheduled-task draft with project context and inherited system defaults. */
 export function createAutomationDraft(
@@ -11,6 +25,8 @@ export function createAutomationDraft(
     id: '',
     kind: 'cron',
     name: '',
+    presentation: { name_mode: 'auto', title_mode: 'auto', title_template: '{name} · {date}',
+      group_mode: 'auto', group_id: null, allow_group_creation: true, conversation_mode: 'new' },
     prompt: '',
     status: 'ACTIVE',
     rrule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0;BYSECOND=0',
@@ -50,10 +66,13 @@ export function prepareAutomationDefinitionForSave(
     ...portableDraft
   } = legacyDraft;
   const projectId = draft.target?.projectId.trim() || '';
+  const presentation = automationPresentation(draft);
+  const reuse = draft.kind === 'heartbeat' || presentation.conversation_mode === 'reuse';
   return {
     ...portableDraft,
+    presentation,
     rrule,
-    execution_environment: draft.kind === 'heartbeat'
+    execution_environment: reuse
       ? 'local'
       : draft.execution_environment,
     target: draft.kind === 'cron' && projectId
@@ -62,16 +81,20 @@ export function prepareAutomationDefinitionForSave(
     cwds: draft.kind === 'cron'
       ? (projectId ? [projectId] : [])
       : draft.cwds.map((path) => path.trim()).filter(Boolean),
-    target_thread_id: draft.kind === 'heartbeat' ? draft.target_thread_id : null,
+    target_thread_id: reuse ? draft.target_thread_id : null,
   };
 }
 
 /** Basic form completeness; filesystem/Git validation remains authoritative in Rust. */
 export function isAutomationDraftComplete(draft: AutomationDefinition | null): boolean {
+  if (!draft) return false;
+  const p = automationPresentation(draft);
   return Boolean(
     draft
-    && draft.name.trim()
+    && (p.name_mode === 'auto' || draft.name.trim())
     && draft.prompt.trim()
+    && (p.title_mode === 'auto' || p.title_template.trim())
+    && (p.group_mode !== 'fixed' || p.group_id)
     && (draft.kind === 'cron'
       ? draft.target?.projectId.trim()
       : draft.target_thread_id?.trim()),

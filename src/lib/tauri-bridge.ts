@@ -611,6 +611,7 @@ export interface AutomationDefinition {
   id: string;
   kind: 'cron' | 'heartbeat';
   name: string;
+  presentation?: AutomationPresentation;
   prompt: string;
   status: 'ACTIVE' | 'PAUSED';
   rrule: string;
@@ -639,6 +640,25 @@ export interface AutomationDefinition {
   } | null;
   created_at: number;
   updated_at: number;
+}
+
+export interface AutomationPresentation {
+  name_mode: 'auto' | 'fixed';
+  title_mode: 'auto' | 'fixed';
+  title_template: string;
+  group_mode: 'auto' | 'fixed' | 'none';
+  group_id: string | null;
+  allow_group_creation: boolean;
+  conversation_mode: 'new' | 'reuse';
+}
+
+export interface AutomationPresentationSuggestion {
+  name: string;
+  title: string;
+  group_id: string | null;
+  new_group_label: string | null;
+  used_model: boolean;
+  warning: string | null;
 }
 
 export interface AutomationSummary extends AutomationDefinition {
@@ -1259,6 +1279,17 @@ export const bridge = {
 
   saveCustomPreviews: (data: Record<string, string>) =>
     invoke<void>('save_custom_previews', { data }),
+
+  renameSessionTitle: (sessionId: string, title: string) =>
+    invoke<void>('rename_session_title', { sessionId, title }),
+
+  suggestAutomationPresentation: (definition: AutomationDefinition) =>
+    invoke<AutomationPresentationSuggestion>('suggest_automation_presentation', { definition }),
+
+  saveAutomationPresentation: (definition: AutomationDefinition) =>
+    invoke<AutomationSummary>('save_automation_presentation', { definition }),
+
+  repairAutomationTitles: () => invoke<number>('repair_automation_titles'),
 
   loadConversationRuntimePreferences: () =>
     invoke<Record<string, ConversationRuntimePreference>>('load_conversation_runtime_preferences'),

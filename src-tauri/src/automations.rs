@@ -8,6 +8,7 @@ pub mod recovery;
 mod completion_review;
 mod run_contract;
 mod stream_activity;
+pub mod presentation;
 
 use chrono::{Datelike, Duration as ChronoDuration, Local, TimeZone, Timelike, Utc, Weekday};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -45,6 +46,7 @@ const DEFAULT_AUTOMATION_INACTIVITY_TIMEOUT_SECS: u64 = 15 * 60;
 const DEFAULT_AUTOMATION_PIPE_DRAIN_TIMEOUT_SECS: u64 = 5;
 static SCHEDULER_STARTED: AtomicBool = AtomicBool::new(false);
 static RUN_CANCELLATIONS: OnceLock<Mutex<HashMap<String, watch::Sender<bool>>>> = OnceLock::new();
+static DEFINITION_WRITES: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +95,7 @@ pub struct AutomationDefinition {
     pub id: String,
     pub kind: String,
     pub name: String,
+    pub presentation: presentation::AutomationPresentation,
     pub prompt: String,
     pub status: String,
     pub rrule: String,
@@ -133,6 +136,7 @@ impl Default for AutomationDefinition {
             id: String::new(),
             kind: "cron".to_string(),
             name: String::new(),
+            presentation: presentation::AutomationPresentation::default(),
             prompt: String::new(),
             status: ACTIVE.to_string(),
             rrule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0;BYSECOND=0".to_string(),
@@ -1538,6 +1542,7 @@ fn next_occurrence(rrule: &str, after_ms: i64) -> Result<i64, String> {
 }
 
 fn validate_definition(definition: &AutomationDefinition) -> Result<(), String> {
+    presentation::validate(definition)?;
     if !matches!(definition.kind.as_str(), "cron" | "heartbeat") {
         return Err("kind must be cron or heartbeat".to_string());
     }
@@ -1823,10 +1828,9 @@ fn reconcile_definition(
             // Preserve the indexed schedule point, including an overdue one.
             // Recomputing from "now" here would erase the catch-up signal before
             // claim_due_automations can atomically claim it.
-            Some((Some(existing_next), _, stored_rrule, stored_status, stored_updated))
+            Some((Some(existing_next), _, stored_rrule, stored_status, _))
                 if stored_rrule == &definition.rrule
-                    && stored_status == ACTIVE
-                    && *stored_updated == definition.updated_at =>
+                    && stored_status == ACTIVE =>
             {
                 Some(*existing_next)
             }
@@ -2072,10 +2076,28 @@ pub fn get_automation(id: String) -> Result<AutomationSummary, String> {
 pub fn upsert_automation(
     mut definition: AutomationDefinition,
 ) -> Result<AutomationSummary, String> {
+    let _guard = DEFINITION_WRITES.get_or_init(|| Mutex::new(())).lock().map_err(|_| "Schedule update lock unavailable")?;
+    upsert_definition_unlocked(&mut definition)
+}
+
+fn update_automatic_name(snapshot: &AutomationDefinition, name: &str) -> Result<(), String> {
+    let _guard = DEFINITION_WRITES.get_or_init(|| Mutex::new(())).lock().map_err(|_| "Schedule update lock unavailable")?;
+    let mut latest = load_definition(&snapshot.id)?;
+    if latest.updated_at == snapshot.updated_at && latest.presentation.name_mode == "auto" {
+        latest.name = name.into();
+        upsert_definition_unlocked(&mut latest)?;
+    }
+    Ok(())
+}
+
+fn upsert_definition_unlocked(definition: &mut AutomationDefinition) -> Result<AutomationSummary, String> {
+    if definition.name.trim().is_empty() && definition.presentation.name_mode == "auto" {
+        definition.name = presentation::fallback_name(&definition.prompt);
+    }
     let now = now_ms();
     if definition.id.trim().is_empty() {
         definition.id = sanitize_id(&definition.name);
-        if definition.id.is_empty() {
+        if definition.id.is_empty() || definition_path(&definition.id)?.exists() {
             definition.id = format!("automation-{}", uuid::Uuid::new_v4().simple());
         }
     }
@@ -2086,9 +2108,10 @@ pub fn upsert_automation(
         definition.created_at = now;
     }
     definition.version = 1;
-    clear_legacy_provider_binding(&mut definition);
+    clear_legacy_provider_binding(definition);
     definition.updated_at = now;
     validate_definition(&definition)?;
+    presentation::validate_destination(&definition)?;
     let definition = save_definition(&definition)?;
     let connection = open_database()?;
     reconcile_definition(&connection, &definition)?;
@@ -3934,6 +3957,9 @@ fn automation_session_target(
     definition: &AutomationDefinition,
     run_id: &str,
 ) -> Result<AutomationSessionTarget, String> {
+    if definition.kind == "cron" && definition.presentation.conversation_mode == "reuse" {
+        return presentation::session_target(definition, run_id);
+    }
     if definition.kind == "cron" {
         let parsed = uuid::Uuid::parse_str(run_id).map_err(|_| {
             "Scheduled run ID cannot be used as a durable Claude session ID".to_string()
@@ -4550,6 +4576,17 @@ async fn execute_automation_session(
     session_target: &AutomationSessionTarget,
 ) -> Result<AutomationExecution, AutomationExecutionError> {
     let mut control = AutomationRunControl::new(run_id)?;
+    let _session_ownership = presentation::reserve_session(&session_target.session_id, run_id, &control).await?;
+    let mut cancellation = control.cancel.clone();
+    let presentation = presentation::prepare_session(definition, session_target, scheduled_at.unwrap_or(started_at));
+    let prepared = tokio::select! {
+        result = presentation => result,
+        _ = cancellation.changed() => { control.remaining_time()?; Err("Organization interrupted".into()) },
+    };
+    if let Err(error) = prepared {
+        eprintln!("[BLACKBOX AUTOMATIONS] presentation fallback: {error}");
+    }
+    control.remaining_time()?;
     if definition.kind == "cron" {
         control.contract = Some(run_contract::RunContract::persist(
             &automation_data_dir()?.join("run-contracts"),
@@ -5032,7 +5069,7 @@ fn attention_completion_failure(
 }
 
 async fn execute_automation(
-    definition: AutomationDefinition,
+    mut definition: AutomationDefinition,
     run_id: String,
     scheduled_at: Option<i64>,
     retry_of_run_id: Option<String>,
@@ -5043,6 +5080,7 @@ async fn execute_automation(
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     let started_at = now_ms();
+    presentation::refresh_automatic_name(&mut definition).await;
     let session_target = automation_session_target(&definition, &run_id);
     let durable_session_id = session_target
         .as_ref()
@@ -5104,7 +5142,7 @@ async fn execute_automation(
                         };
                         match session_indexed {
                             Ok(()) => {
-                                execute_automation_session(
+                                let execution = execute_automation_session(
                                     &definition,
                                     scheduled_at,
                                     started_at,
@@ -5112,7 +5150,9 @@ async fn execute_automation(
                                     &directory.execution_cwd,
                                     &session_target,
                                 )
-                                .await
+                                .await;
+                                presentation::mark_initialized(&definition, &session_target);
+                                execution
                             }
                             Err(error) => {
                                 let rollback = rollback_prepared_execution_directory(
@@ -5391,9 +5431,13 @@ fn recover_interrupted_runs() -> Result<usize, String> {
     Ok(interrupted.len())
 }
 
-pub fn start_scheduler() {
+pub fn start_scheduler(app: AppHandle) {
+    presentation::set_app(app);
     if SCHEDULER_STARTED.swap(true, Ordering::SeqCst) {
         return;
+    }
+    if let Err(error) = presentation::repair_automation_titles() {
+        eprintln!("[BLACKBOX AUTOMATIONS] historical title repair deferred: {error}");
     }
     match recover_interrupted_runs() {
         Ok(count) if count > 0 => {
@@ -6769,6 +6813,14 @@ pub fn run_cli(arguments: &[String]) -> Result<String, String> {
                 definition.cwds = vec![cwd];
             }
             serde_json::to_string_pretty(&upsert_automation(definition)?).map_err(|e| e.to_string())
+        }
+        "presentation" => {
+            let id = arguments.get(1).ok_or("presentation requires an automation id")?;
+            let suggestion = tauri::async_runtime::block_on(presentation::suggest_automation_presentation(load_definition(id)?))?;
+            serde_json::to_string_pretty(&suggestion).map_err(|e| e.to_string())
+        }
+        "repair-titles" => {
+            Ok(serde_json::json!({"repaired":presentation::repair_automation_titles()?}).to_string())
         }
         "pause" | "resume" => {
             let id = arguments

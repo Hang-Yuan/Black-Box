@@ -132,6 +132,10 @@ struct SessionMetadataAuthority {
     /// and cross-computer restore transactional instead of best-effort.
     #[serde(default)]
     custom_previews: BTreeMap<String, String>,
+    #[serde(default)]
+    automation_titles: BTreeMap<String, String>,
+    #[serde(default)]
+    automation_groups: BTreeMap<String, String>,
     /// Last explicitly selected provider/key route and main model for each
     /// conversation. Credentials stay exclusively in providers.json.
     #[serde(default)]
@@ -151,6 +155,8 @@ impl Default for SessionMetadataAuthority {
             pinned_session_ids: BTreeSet::new(),
             archived_session_ids: BTreeSet::new(),
             custom_previews: BTreeMap::new(),
+            automation_titles: BTreeMap::new(),
+            automation_groups: BTreeMap::new(),
             conversation_runtime_preferences: BTreeMap::new(),
             tombstones: SessionMetadataTombstones::default(),
             imports: SessionMetadataImports::default(),
@@ -1092,6 +1098,88 @@ pub(crate) fn load_custom_previews() -> Result<Value, String> {
     load_custom_previews_in(&current_home()?)
 }
 
+/// Change one title without replacing titles created concurrently by a schedule.
+#[tauri::command]
+pub fn rename_session_title(session_id: String, title: String) -> Result<(), String> {
+    if session_id.starts_with("draft_") { return Ok(()); }
+    uuid::Uuid::parse_str(&session_id).map_err(|_| "Invalid conversation ID")?;
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 200 { return Err("A title of at most 200 characters is required".into()); }
+    let home = current_home()?;
+    with_authority_lock(|| {
+        let mut authority = read_authority_unlocked(&home)?;
+        authority.custom_previews.insert(session_id.clone(), title.into());
+        authority.automation_titles.remove(&session_id);
+        authority.tombstones.cleared_custom_preview_ids.remove(&session_id);
+        persist_authority_unlocked(&home, &mut authority)
+    })
+}
+
+pub(crate) fn repair_automation_title(home: &Path, session: &str, title: &str) -> Result<bool, String> {
+    with_authority_lock(|| {
+        let mut authority = read_authority_unlocked(home)?;
+        if authority.tombstones.deleted_session_ids.contains(session)
+            || authority.tombstones.cleared_custom_preview_ids.contains(session) { return Ok(false); }
+        if authority.custom_previews.get(session).is_some_and(|s| !s.trim().starts_with("<command-message>")) {
+            return Ok(false);
+        }
+        authority.custom_previews.insert(session.into(), title.into());
+        authority.automation_titles.insert(session.into(), title.into());
+        persist_authority_unlocked(home, &mut authority)?;
+        Ok(true)
+    })
+}
+
+/// Apply only scheduler-owned metadata; a sidebar rename or move wins.
+/// Group creation and membership are one write, and equal names reuse a group.
+pub(crate) fn apply_automation_presentation(
+    home: &Path, session: &str, workspace: &str, title: &str,
+    group_id: Option<&str>, new_group_label: Option<&str>,
+) -> Result<(), String> {
+    with_authority_lock(|| {
+        let mut authority = read_authority_unlocked(home)?;
+        if authority.tombstones.deleted_session_ids.contains(session) { return Err("Conversation was deleted".into()); }
+        let current = authority.custom_previews.get(session);
+        let generated = authority.automation_titles.get(session);
+        if !authority.tombstones.cleared_custom_preview_ids.contains(session)
+            && (current.is_none() || current == generated || current.is_some_and(|s| s.starts_with("<command-message>"))) {
+            authority.custom_previews.insert(session.into(), title.into());
+            authority.automation_titles.insert(session.into(), title.into());
+        }
+        let current_group = authority.groups.iter().find(|g| g.session_ids.iter().any(|id| id == session)).map(|g| g.id.clone());
+        let manual_detach = authority.tombstones.removed_group_memberships.iter().any(|r| r.session_id == session);
+        let can_assign = !manual_detach && (current_group.is_none() || current_group.as_ref() == authority.automation_groups.get(session));
+        if can_assign {
+            let mut target = group_id.map(str::to_string);
+            if let Some(id) = target.as_ref() {
+                if !authority.groups.iter().any(|g| &g.id == id && g.workspace == workspace) {
+                    return Err("The selected group is unavailable in this project".into());
+                }
+            } else if let Some(label) = new_group_label.filter(|s| !s.trim().is_empty()) {
+                if let Some(group) = authority.groups.iter().find(|g| g.workspace == workspace && g.label.trim().to_lowercase() == label.trim().to_lowercase()) {
+                    target = Some(group.id.clone());
+                } else {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    authority.groups.insert(0, SessionGroupMetadata { id:id.clone(),label:label.trim().into(),workspace:workspace.into(),..Default::default() });
+                    target = Some(id);
+                }
+            }
+            if let Some(target) = target {
+                for group in &mut authority.groups {
+                    if group.id == target {
+                        if !group.session_ids.iter().any(|id| id == session) { group.session_ids.push(session.into()); }
+                    } else {
+                        group.session_ids.retain(|id| id != session);
+                        group.pinned_in_group.retain(|id| id != session);
+                    }
+                }
+                authority.automation_groups.insert(session.into(), target);
+            }
+        }
+        persist_authority_unlocked(home, &mut authority)
+    })
+}
+
 pub(crate) fn save_custom_previews(data: Value) -> Result<(), String> {
     save_custom_previews_in(&current_home()?, data)
 }
@@ -1813,6 +1901,47 @@ pub(crate) fn migrate_legacy_client_sessions() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn schedules_deduplicate_groups_and_preserve_manual_names_and_moves() {
+        use super::*;
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        apply_automation_presentation(home, "a", "~/work", "第一天", None, Some("复盘")).unwrap();
+        apply_automation_presentation(home, "b", "~/work", "第二天", None, Some("复盘")).unwrap();
+        let groups = load_session_groups_in(home).unwrap();
+        assert_eq!(groups.as_array().unwrap().len(), 1);
+        assert_eq!(groups[0]["sessionIds"], json!(["a", "b"]));
+        apply_automation_presentation(home, "a", "~/work", "更新的自动标题", None, Some("复盘")).unwrap();
+        assert_eq!(load_custom_previews_in(home).unwrap()["a"], "更新的自动标题");
+        save_custom_previews_in(home, json!({"a":"我手动起的名字","b":"第二天"})).unwrap();
+        mutate_group_in(home, "move_conversation_to_group", &json!({"group_id":"ungrouped","session_id":"a","workspace":"~/work"})).unwrap();
+        apply_automation_presentation(home, "a", "~/work", "下一天", None, Some("另一个组")).unwrap();
+        assert_eq!(load_custom_previews_in(home).unwrap()["a"], "我手动起的名字");
+        let groups = load_session_groups_in(home).unwrap();
+        assert_eq!(groups.as_array().unwrap().len(), 1);
+        assert_eq!(groups[0]["sessionIds"], json!(["b"]));
+    }
+
+    #[test]
+    fn schedule_metadata_rejects_cross_project_groups_and_repairs_only_generated_titles() {
+        use super::*;
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        apply_automation_presentation(home, "a", "~/work", "第一天", None, Some("复盘")).unwrap();
+        let groups = load_session_groups_in(home).unwrap();
+        let id = groups[0]["id"].as_str().unwrap();
+        assert!(apply_automation_presentation(home, "b", "~/elsewhere", "错误归组", Some(id), None).is_err());
+        assert!(load_custom_previews_in(home).unwrap().get("b").is_none());
+        save_custom_previews_in(home, json!({"raw":"<command-message>daily-dream","manual":"我的名字"})).unwrap();
+        assert!(repair_automation_title(home,"raw","每日做梦 · 2026-11-29").unwrap());
+        assert!(!repair_automation_title(home,"manual","替代").unwrap());
+        assert!(!repair_automation_title(home,"raw","重复修复").unwrap());
+        assert_eq!(load_custom_previews_in(home).unwrap()["manual"], "我的名字");
+        assert_eq!(load_custom_previews_in(home).unwrap()["raw"], "每日做梦 · 2026-11-29");
+    }
+
     #[test]
     fn creating_in_a_group_preserves_identity_and_later_sidebar_edits() {
         use crate::{conversation_drafts::create_with_group_at, conversation_messages};

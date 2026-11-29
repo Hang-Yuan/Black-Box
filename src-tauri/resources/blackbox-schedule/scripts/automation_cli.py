@@ -48,7 +48,7 @@ def main() -> int:
     get_parser.add_argument("id")
     upsert_parser = subparsers.add_parser("upsert")
     upsert_parser.add_argument("--file", required=True, type=Path)
-    for command in ("pause", "resume", "delete", "run"):
+    for command in ("pause", "resume", "delete", "run", "presentation"):
         command_parser = subparsers.add_parser(command)
         command_parser.add_argument("id")
     runs_parser = subparsers.add_parser("runs")

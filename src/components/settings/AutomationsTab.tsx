@@ -1,9 +1,12 @@
+import { AutomationPresentationFields } from './AutomationPresentationFields';
+import { flushGroupPersistence } from '../../stores/groupPersistence';
 import { needsCompletionReview } from '../../lib/automation-output';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostartEnabled } from '@tauri-apps/plugin-autostart';
 import { open } from '@tauri-apps/plugin-dialog';
 import { bridge, type AutomationDefinition, type AutomationRun, type AutomationSummary, type AutomationWorktreeFileDiff, type AutomationWorktreeReview } from '../../lib/tauri-bridge';
 import {
+  automationPresentation,
   createAutomationDraft,
   isAutomationDraftComplete,
   prepareAutomationDefinitionForSave,
@@ -549,6 +552,9 @@ export function AutomationsTab({ standalone = false, onClose }: AutomationsTabPr
     setWorktreeAvailable(null);
     setEditing({
       ...definition,
+      kind: 'cron',
+      presentation: automationPresentation(definition),
+      target: definition.target || (definition.cwds[0] ? { type: 'project', projectId: definition.cwds[0] } : null),
       model: definition.model ? normalizeModelTier(definition.model) : null,
       auxiliary_model: definition.auxiliary_model
         ? normalizeModelTier(definition.auxiliary_model)
@@ -578,35 +584,6 @@ export function AutomationsTab({ standalone = false, onClose }: AutomationsTabPr
     } : current);
   }, [t]);
 
-  const changeKind = useCallback((kind: 'cron' | 'heartbeat') => {
-    setEditing((current) => {
-      if (!current) return current;
-      if (kind === 'heartbeat') {
-        const targetThreadId = current.target_thread_id || activeConversation?.cliResumeId || null;
-        const conversation = resumableConversations.find(
-          (session) => session.cliResumeId === targetThreadId,
-        );
-        return {
-          ...current,
-          kind,
-          execution_environment: 'local',
-          target_thread_id: targetThreadId,
-          cwds: conversation?.projectDir ? [conversation.projectDir] : current.cwds,
-        };
-      }
-      const projectId = current.target?.projectId || workingDirectory || '';
-      return {
-        ...current,
-        kind,
-        execution_environment: current.kind === 'heartbeat'
-          ? 'worktree'
-          : current.execution_environment,
-        target: { type: 'project', projectId },
-        cwds: projectId ? [projectId] : current.cwds,
-      };
-    });
-  }, [activeConversation, resumableConversations, workingDirectory]);
-
   const selectHeartbeatConversation = useCallback((targetThreadId: string) => {
     const conversation = resumableConversations.find(
       (session) => session.cliResumeId === targetThreadId,
@@ -624,11 +601,12 @@ export function AutomationsTab({ standalone = false, onClose }: AutomationsTabPr
     setError('');
     try {
       await useProviderStore.getState().flushSave();
+      await flushGroupPersistence();
       const definition = prepareAutomationDefinitionForSave(
         editing,
         buildRule(frequency, time, interval, days),
       );
-      await bridge.upsertAutomation(definition);
+      await bridge.saveAutomationPresentation(definition);
       setEditing(null);
       await load();
     } catch (reason) {
@@ -801,21 +779,7 @@ export function AutomationsTab({ standalone = false, onClose }: AutomationsTabPr
             <button onClick={() => setEditing(null)} className="text-[12px] text-text-muted hover:text-text-primary">{t('common.cancel')}</button>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <label className="space-y-1">
-              <span className="text-[11px] text-text-muted">{t('automations.name')}</span>
-              <input value={editing.name} onChange={(event) => setEditing({ ...editing, name: event.target.value })}
-                className="w-full rounded-md border border-border-subtle bg-bg-card px-3 py-2 text-[12px] text-text-primary outline-none focus:border-accent/60" />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[11px] text-text-muted">{t('automations.kind')}</span>
-              <select value={editing.kind} onChange={(event) => changeKind(event.target.value as 'cron' | 'heartbeat')}
-                className="w-full rounded-md border border-border-subtle bg-bg-card px-3 py-2 text-[12px] text-text-primary outline-none">
-                <option value="cron">{t('automations.kind.cron')}</option>
-                <option value="heartbeat">{t('automations.kind.heartbeat')}</option>
-              </select>
-            </label>
-          </div>
+          <AutomationPresentationFields definition={editing} onChange={setEditing} />
 
           <label className="block space-y-1">
             <span className="text-[11px] text-text-muted">{t('automations.prompt')}</span>
@@ -951,6 +915,7 @@ export function AutomationsTab({ standalone = false, onClose }: AutomationsTabPr
                 <label className="space-y-1">
                   <span>{t('automations.executionEnvironment')}</span>
                   <select value={editing.execution_environment || 'local'}
+                    disabled={editing.presentation?.conversation_mode === 'reuse'}
                     onChange={(event) => setEditing({ ...editing, execution_environment: event.target.value as 'local' | 'worktree' })}
                     className="w-full rounded-md border border-border-subtle bg-bg-card px-3 py-2 text-text-primary">
                     <option value="worktree" disabled={worktreeAvailable === false}>

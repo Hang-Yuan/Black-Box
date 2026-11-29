@@ -4,6 +4,7 @@ const disk = vi.hoisted(() => ({ names: {} as Record<string, string>, groups: []
 vi.mock('../../lib/tauri-bridge', () => ({
   bridge: {
     saveCustomPreviews: vi.fn(async (names) => { disk.names = structuredClone(names); }),
+    renameSessionTitle: vi.fn(async (id, name) => { disk.names[id] = name; }),
     loadCustomPreviews: vi.fn(async () => structuredClone(disk.names)),
     saveSessionGroups: vi.fn(async (groups) => { disk.groups = structuredClone(groups); return structuredClone(disk.groups); }),
     loadSessionGroups: vi.fn(async () => structuredClone(disk.groups)),

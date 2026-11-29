@@ -357,9 +357,10 @@ export function ConversationList() {
     let unlisten: (() => void) | undefined;
     listen('sessions:changed', () => {
       fetchSessions();
+      void loadCustomPreviewsFromDisk();
     }).then((fn) => { unlisten = fn; }).catch(() => {});
     return () => { unlisten?.(); };
-  }, [fetchSessions]);
+  }, [fetchSessions, loadCustomPreviewsFromDisk]);
 
   // Debounce content search: 300ms after searchQuery changes, ≥2 chars
   useEffect(() => {
