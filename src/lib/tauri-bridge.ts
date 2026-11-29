@@ -643,6 +643,7 @@ export interface AutomationDefinition {
 }
 
 export interface AutomationPresentation {
+  language?: 'auto' | 'zh' | 'en';
   name_mode: 'auto' | 'fixed';
   title_mode: 'auto' | 'fixed';
   title_template: string;

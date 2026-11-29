@@ -34,7 +34,7 @@ export function AutomationPresentationFields({ definition: d, onChange }: {
     const before = revision.current;
     try {
       await useProviderStore.getState().flushSave();
-      const result = await bridge.suggestAutomationPresentation(d);
+      const result = await bridge.suggestAutomationPresentation({ ...d, presentation: { ...p, language: zh ? 'zh' : 'en' } });
       if (before !== revision.current) return;
       setSuggestion(result);
       if (p.name_mode === 'auto') onChange({ ...latest.current, name: result.name });

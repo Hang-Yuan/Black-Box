@@ -39,6 +39,7 @@ API key, or other credential binding.
   "kind": "cron",
   "name": "Short task name",
   "presentation": {
+    "language": "auto",
     "name_mode": "auto",
     "title_mode": "auto",
     "title_template": "{name} · {date}",
@@ -85,6 +86,9 @@ Use `name_mode: fixed` when the user supplies a name to keep. With `auto`, the
 model refreshes a short name from task instructions at execution time; a
 readable fallback is used when the naming model is unavailable. The model
 preview can be requested using `presentation <id>` without running the task.
+Set `language` to `zh` or `en` when the user's preferred display language is
+known. The settings form saves the interface language; `auto` follows existing
+group labels and the task language.
 
 Use `title_mode: fixed` and `title_template` for a literal conversation title
 or a format with `{name}`, `{date}`, and `{time}`. Use `auto` for model naming.

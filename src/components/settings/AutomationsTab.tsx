@@ -606,6 +606,7 @@ export function AutomationsTab({ standalone = false, onClose }: AutomationsTabPr
         editing,
         buildRule(frequency, time, interval, days),
       );
+      definition.presentation = { ...automationPresentation(definition), language: locale };
       await bridge.saveAutomationPresentation(definition);
       setEditing(null);
       await load();
@@ -614,7 +615,7 @@ export function AutomationsTab({ standalone = false, onClose }: AutomationsTabPr
     } finally {
       setBusy(false);
     }
-  }, [editing, frequency, time, interval, days, load]);
+  }, [editing, frequency, time, interval, days, load, locale]);
 
   const prepareProviderForRun = useCallback(async () => {
     const providerState = useProviderStore.getState();
