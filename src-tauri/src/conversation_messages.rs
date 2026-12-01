@@ -15,6 +15,7 @@ pub(crate) struct ConversationMessage {
     pub created_at: i64,
     pub detail: Option<String>,
     pub delivery_mode: String,
+    pub requested_delivery_mode: String,
     pub delivery_action: Option<String>,
     pub in_reply_to: Option<String>,
 }
@@ -97,6 +98,14 @@ pub(crate) fn open_at(path: &Path) -> Result<Connection, String> {
             )
             .map_err(|e| e.to_string())?;
     }
+    let has_requested_mode: bool = migration.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peer_messages') WHERE name='requested_delivery_mode')",
+        [], |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !has_requested_mode {
+        migration.execute("ALTER TABLE peer_messages ADD COLUMN requested_delivery_mode TEXT", [])
+            .map_err(|e| e.to_string())?;
+    }
     let has_action: bool = migration.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('peer_messages') WHERE name='delivery_action')",
         [], |r| r.get(0),
@@ -154,12 +163,13 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationMessage> {
         delivery_mode: row.get(7)?,
         delivery_action: row.get(8)?,
         in_reply_to: row.get(9)?,
+        requested_delivery_mode: row.get(10)?,
     })
 }
 
 fn lookup(db: &Connection, id: &str) -> Result<ConversationMessage, String> {
     db.query_row(
-        "SELECT id,source_id,target_id,text,status,created_at,detail,delivery_mode,delivery_action,in_reply_to FROM peer_messages WHERE id=?1",
+        "SELECT id,source_id,target_id,text,status,created_at,detail,delivery_mode,delivery_action,in_reply_to,COALESCE(requested_delivery_mode,delivery_mode) FROM peer_messages WHERE id=?1",
         [id], decode,
     ).map_err(|e| e.to_string())
 }
@@ -172,10 +182,17 @@ pub(crate) fn enqueue_at(
     key: &str,
     mode: &str,
 ) -> Result<ConversationMessage, String> {
+    enqueue_with_policy_at(db, source, target, text, key, mode, crate::desktop_bridge::CodexDeliveryPolicy::Sender)
+}
+
+pub(crate) fn enqueue_with_policy_at(
+    db: &mut Connection, source: &str, target: &str, text: &str, key: &str, mode: &str,
+    policy: crate::desktop_bridge::CodexDeliveryPolicy,
+) -> Result<ConversationMessage, String> {
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let message = enqueue_in_transaction(&tx, source, target, text, key, mode)?;
+    let message = enqueue_related_in_transaction(&tx, source, target, text, key, mode, None, policy)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(message)
 }
@@ -188,7 +205,7 @@ pub(crate) fn enqueue_in_transaction(
     key: &str,
     mode: &str,
 ) -> Result<ConversationMessage, String> {
-    enqueue_related_in_transaction(tx, source, target, text, key, mode, None)
+    enqueue_related_in_transaction(tx, source, target, text, key, mode, None, crate::desktop_bridge::CodexDeliveryPolicy::Sender)
 }
 
 fn enqueue_related_in_transaction(
@@ -199,6 +216,7 @@ fn enqueue_related_in_transaction(
     key: &str,
     mode: &str,
     in_reply_to: Option<&str>,
+    policy: crate::desktop_bridge::CodexDeliveryPolicy,
 ) -> Result<ConversationMessage, String> {
     if !["steer", "queue"].contains(&mode) {
         return Err("Invalid delivery mode".into());
@@ -223,7 +241,7 @@ fn enqueue_related_in_transaction(
         let old = lookup(&tx, &id)?;
         if old.target_id != target
             || old.text != text
-            || old.delivery_mode != mode
+            || old.requested_delivery_mode != mode
             || old.in_reply_to.as_deref() != in_reply_to
         {
             return Err("Client message key already belongs to different content".into());
@@ -242,10 +260,17 @@ fn enqueue_related_in_transaction(
         return Err("Conversation message rate limit reached; wait one minute".into());
     }
     let id = uuid::Uuid::new_v4().to_string();
+    // The user's persisted reception choice takes precedence over a model's
+    // queue preference. Pin both values per receipt so retries remain stable
+    // even when the user changes the setting after an unknown outcome.
+    let effective_mode = if target.starts_with("codex:")
+        && policy == crate::desktop_bridge::CodexDeliveryPolicy::AutoSteer {
+        "steer"
+    } else { mode };
     tx.execute(
-        "INSERT INTO peer_messages (id,source_id,target_id,client_key,text,status,created_at,detail,delivery_mode,in_reply_to)
-         VALUES (?1,?2,?3,?4,?5,'queued',?6,NULL,?7,?8)",
-        params![id, source, target, key, text, now, mode, in_reply_to],
+        "INSERT INTO peer_messages (id,source_id,target_id,client_key,text,status,created_at,detail,delivery_mode,in_reply_to,requested_delivery_mode)
+         VALUES (?1,?2,?3,?4,?5,'queued',?6,NULL,?7,?8,?9)",
+        params![id, source, target, key, text, now, effective_mode, in_reply_to, mode],
     )
     .map_err(|e| e.to_string())?;
     lookup(tx, &id)
@@ -258,7 +283,9 @@ pub(crate) fn enqueue(
     key: &str,
     mode: &str,
 ) -> Result<ConversationMessage, String> {
-    enqueue_at(&mut open()?, source, target, text, key, mode)
+    let policy = if target.starts_with("codex:") { crate::desktop_bridge::codex_delivery_policy()? }
+        else { crate::desktop_bridge::CodexDeliveryPolicy::Sender };
+    enqueue_with_policy_at(&mut open()?, source, target, text, key, mode, policy)
 }
 
 fn validate_address(id: &str) -> Result<(), String> {
@@ -290,7 +317,7 @@ pub(crate) fn fail_queued(id: &str, detail: &str) -> Result<(), String> {
 pub(crate) fn list_at(db: &Connection) -> Result<Vec<ConversationMessage>, String> {
     let mut statement = db
         .prepare(
-            "SELECT id,source_id,target_id,text,status,created_at,detail,delivery_mode,delivery_action,in_reply_to FROM peer_messages
+            "SELECT id,source_id,target_id,text,status,created_at,detail,delivery_mode,delivery_action,in_reply_to,COALESCE(requested_delivery_mode,delivery_mode) FROM peer_messages
          WHERE status IN ('queued','dispatching')
             OR (status='uncertain' AND id IN (SELECT message_id FROM codex_queue_handoffs))
             OR (status='uncertain' AND id IN (SELECT message_id FROM codex_control_handoffs))
@@ -327,7 +354,7 @@ pub(crate) fn receipt_at(
         return Err("Message belongs to another conversation".into());
     }
     let mut stmt = db.prepare(
-        "SELECT id,source_id,target_id,text,status,created_at,detail,delivery_mode,delivery_action,in_reply_to
+        "SELECT id,source_id,target_id,text,status,created_at,detail,delivery_mode,delivery_action,in_reply_to,COALESCE(requested_delivery_mode,delivery_mode)
          FROM peer_messages WHERE in_reply_to=?1 AND source_id=?2 AND target_id=?3 ORDER BY created_at,rowid"
     ).map_err(|e| e.to_string())?;
     let replies = stmt
@@ -372,6 +399,7 @@ pub(crate) fn enqueue_reply_at(
         key,
         "steer",
         Some(parent_id),
+        crate::desktop_bridge::CodexDeliveryPolicy::Sender,
     )?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(reply)
@@ -497,6 +525,41 @@ mod tests {
     const A: &str = "10000000-0000-4000-8000-000000000001";
     const B: &str = "10000000-0000-4000-8000-000000000002";
     const C: &str = "10000000-0000-4000-8000-000000000003";
+
+    #[test]
+    fn automatic_reception_overrides_model_queue_and_pins_retries_across_setting_changes() {
+        use crate::desktop_bridge::CodexDeliveryPolicy::{AutoSteer, Sender};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mailbox.sqlite");
+        let mut db = open_at(&path).unwrap();
+        let target = format!("codex:{B}");
+        let old = enqueue_with_policy_at(&mut db, A, &target, "old", "old", "queue", Sender).unwrap();
+        let m = enqueue_with_policy_at(&mut db, A, &target, "new", "once", "queue", AutoSteer).unwrap();
+        assert_eq!(m.delivery_mode, "steer");
+        assert_eq!(m.requested_delivery_mode, "queue");
+        assert_eq!(lookup(&db, &old.id).unwrap().delivery_mode, "queue");
+        assert!(claim_at(&db, &m.id).unwrap());
+        settle_at(&db, &m.id, "delivered", None, Some("steered".into())).unwrap();
+        drop(db);
+        let mut db = open_at(&path).unwrap();
+        let retry = enqueue_with_policy_at(&mut db, A, &target, "new", "once", "queue", Sender).unwrap();
+        assert_eq!(retry.id, m.id);
+        assert_eq!(retry.status, "delivered");
+        assert_eq!(retry.delivery_mode, "steer");
+        assert_eq!(retry.requested_delivery_mode, "queue");
+        assert!(!claim_at(&db, &retry.id).unwrap());
+        assert!(enqueue_with_policy_at(&mut db, A, &target, "new", "once", "steer", AutoSteer).is_err());
+        assert!(enqueue_with_policy_at(&mut db, A, &target, "changed", "once", "queue", AutoSteer).is_err());
+        let follow_sender = enqueue_with_policy_at(&mut db, A, &target, "later", "later", "queue", Sender).unwrap();
+        assert_eq!(follow_sender.delivery_mode, "queue");
+        let blackbox = enqueue_with_policy_at(&mut db, A, B, "local", "local", "queue", AutoSteer).unwrap();
+        assert_eq!(blackbox.delivery_mode, "queue");
+        assert!(enqueue_with_policy_at(&mut db, A, &target, "bad", "bad", "invalid", AutoSteer).is_err());
+        assert_eq!(list_at(&db).unwrap().len(), 4);
+        let receipt = serde_json::to_value(receipt_at(&db, A, &m.id).unwrap()).unwrap();
+        assert_eq!(receipt["deliveryMode"], "steer");
+        assert_eq!(receipt["requestedDeliveryMode"], "queue");
+    }
 
     #[test]
     fn cross_platform_round_trips_keep_identity_and_retry_keys() {

@@ -21,7 +21,14 @@ pub fn maintain_codex_relay() -> Result<serde_json::Value, String> {
     Ok(codex_reconnect::status())
 }
 #[cfg(target_os = "macos")]
-pub fn codex_connection_status() -> serde_json::Value { codex_reconnect::status() }
+pub fn codex_connection_status() -> serde_json::Value {
+    let mut status = codex_reconnect::status();
+    match desktop_bridge::codex_delivery_policy() {
+        Ok(policy) => status["codexDeliveryPolicy"] = serde_json::json!(policy),
+        Err(error) => status["deliveryPolicyError"] = serde_json::json!(error),
+    }
+    status
+}
 #[cfg(target_os = "macos")]
 pub fn run_codex_desktop_relay(args: &[String]) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -13855,6 +13862,7 @@ pub fn run() {
             host_tools::send_conversation_message,
             desktop_bridge::desktop_bridge_status,
             desktop_bridge::configure_desktop_bridge,
+            desktop_bridge::configure_codex_delivery_policy,
             codex_bridge::list_codex_conversations,
             codex_bridge::open_codex_conversation,
             host_tools::create_conversation,

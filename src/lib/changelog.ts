@@ -19,6 +19,17 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.110', date: '2026-12-01',
+    highlights: {
+      zh: ['新增 Codex 消息接收方式：自动引导当前回合，或遵循发送方安排',
+        '自动引导开启后，发送方请求排队的新消息也会接入当前回合；设置在重启后保留',
+        '回执同时保留请求与实际投递方式，重试不会重复发送'],
+      en: ['Choose automatic Codex steering or follow the sender’s delivery preference',
+        'Automatic reception steers new messages even when the sender requests queueing; the setting persists',
+        'Receipts preserve requested and effective delivery modes across retries'],
+    },
+  },
+  {
     version: '0.14.109', date: '2026-12-01',
     highlights: {
       zh: [

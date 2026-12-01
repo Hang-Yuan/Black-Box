@@ -27,6 +27,8 @@ export interface DesktopBridgeStatus {
   running: boolean;
   mcpConfigured: boolean;
   codexAvailable: boolean;
+  codexDeliveryPolicy?: 'sender' | 'autoSteer' | null;
+  deliveryPolicyError?: string | null;
   connection?: {
     state: 'disabled' | 'connected' | 'restartRequired' | 'ready' | 'repairing' | 'needsAttention' | 'queueOnly' | 'unavailable';
     steeringAvailable?: boolean;
@@ -44,6 +46,8 @@ export interface ConversationMessage {
   createdAt: number;
   detail?: string | null;
   deliveryMode?: 'steer' | 'queue';
+  /** Sender's request before the user's Codex reception preference was applied. */
+  requestedDeliveryMode?: 'steer' | 'queue';
   deliveryAction?: 'steered' | 'started' | 'resumed' | 'sent' | null;
   /** Host-validated receipt of the request this message answers. */
   inReplyTo?: string | null;
@@ -1337,6 +1341,8 @@ export const bridge = {
   desktopBridgeStatus: () => invoke<DesktopBridgeStatus>('desktop_bridge_status'),
   openCodexConversation: (id: string) => invoke<void>('open_codex_conversation', { id }),
   configureDesktopBridge: (enable: boolean) => invoke<DesktopBridgeStatus>('configure_desktop_bridge', { enable }),
+
+  configureCodexDeliveryPolicy: (policy: 'sender' | 'autoSteer') => invoke<DesktopBridgeStatus>('configure_codex_delivery_policy', { policy }),
   listCodexConversations: (query = '', offset = 0) => invoke<{ conversations: Array<{ id: string; threadId: string; title: string; project: string }>; nextOffset: number | null }>('list_codex_conversations', { query, offset }),
 
   exportSessionOrganization: (path: string) =>

@@ -26,8 +26,48 @@ static SERVER: OnceLock<Mutex<Option<RunningServer>>> = OnceLock::new();
 static CONFIGURATION: OnceLock<Mutex<()>> = OnceLock::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CodexDeliveryPolicy {
+    #[default]
+    Sender,
+    AutoSteer,
+}
+
 fn root() -> Result<PathBuf, String> {
     Ok(crate::client_runtime::blackbox_dir()?.join("desktop-bridge"))
+}
+
+fn settings_at(path: &std::path::Path) -> Result<Value, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if !value.is_object() {
+                return Err("Invalid conversation bridge settings".into());
+            }
+            Ok(value)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn delivery_policy_at(path: &std::path::Path) -> Result<CodexDeliveryPolicy, String> {
+    let settings = settings_at(path)?;
+    match settings.get("codexDeliveryPolicy") {
+        Some(value) => serde_json::from_value(value.clone()).map_err(|e| e.to_string()),
+        None => Ok(CodexDeliveryPolicy::Sender),
+    }
+}
+
+pub(crate) fn codex_delivery_policy() -> Result<CodexDeliveryPolicy, String> {
+    delivery_policy_at(&root()?.join("settings.json"))
+}
+
+fn update_setting_at(path: &std::path::Path, key: &str, value: Value) -> Result<(), String> {
+    let mut settings = settings_at(path)?;
+    settings[key] = value;
+    private_write(path, &serde_json::to_vec(&settings).map_err(|e| e.to_string())?)
 }
 pub(crate) fn enabled() -> bool {
     root()
@@ -214,8 +254,17 @@ pub(crate) fn desktop_bridge_status() -> Value {
     let connection = crate::codex_reconnect::status();
     #[cfg(not(target_os = "macos"))]
     let connection = json!({"state":"queueOnly","codexAvailable":crate::codex_bridge::home().is_ok_and(|p|p.join("ipc/ipc.sock").exists())});
+    let policy = codex_delivery_policy();
     json!({"enabled":enabled(),"running":RUNNING.load(Ordering::SeqCst),"mcpConfigured":configured(),
-        "codexAvailable":connection["codexAvailable"],"connection":connection})
+        "codexAvailable":connection["codexAvailable"],"connection":connection,
+        "codexDeliveryPolicy":policy.as_ref().ok(),"deliveryPolicyError":policy.as_ref().err()})
+}
+
+#[tauri::command]
+pub(crate) async fn configure_codex_delivery_policy(policy: CodexDeliveryPolicy) -> Result<Value, String> {
+    let _configuration = CONFIGURATION.get_or_init(|| Mutex::new(())).lock().await;
+    update_setting_at(&root()?.join("settings.json"), "codexDeliveryPolicy", json!(policy))?;
+    Ok(desktop_bridge_status())
 }
 
 fn register_mcp() -> Result<(), String> {
@@ -272,12 +321,12 @@ pub(crate) async fn configure_desktop_bridge(
         tokio::task::spawn_blocking(register_mcp)
             .await
             .map_err(|e| e.to_string())??;
-        private_write(&root()?.join("settings.json"), br#"{"enabled":true}"#)?;
+        update_setting_at(&root()?.join("settings.json"), "enabled", json!(true))?;
         #[cfg(target_os = "macos")]
         let _ = crate::codex_reconnect::maintain().await;
         start(app).await?;
     } else {
-        private_write(&root()?.join("settings.json"), br#"{"enabled":false}"#)?;
+        update_setting_at(&root()?.join("settings.json"), "enabled", json!(false))?;
         let mut server = SERVER.get_or_init(|| Mutex::new(None)).lock().await;
         if let Some(server) = server.take() {
             let _ = server.stop.send(true);
@@ -428,6 +477,41 @@ pub(crate) fn run_stdio() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reception_policy_survives_disconnect_reconnect_and_process_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-bridge/settings.json");
+        assert_eq!(delivery_policy_at(&path).unwrap(), CodexDeliveryPolicy::Sender);
+        update_setting_at(&path, "enabled", json!(true)).unwrap();
+        update_setting_at(&path, "custom", json!({"preserve":true})).unwrap();
+        update_setting_at(&path, "codexDeliveryPolicy", json!(CodexDeliveryPolicy::AutoSteer)).unwrap();
+        for enabled in [false, true] {
+            update_setting_at(&path, "enabled", json!(enabled)).unwrap();
+            assert_eq!(delivery_policy_at(&path).unwrap(), CodexDeliveryPolicy::AutoSteer);
+            let reloaded = settings_at(&path).unwrap();
+            assert_eq!(reloaded["enabled"], enabled);
+            assert_eq!(reloaded["custom"]["preserve"], true);
+        }
+        update_setting_at(&path, "codexDeliveryPolicy", json!(CodexDeliveryPolicy::Sender)).unwrap();
+        assert_eq!(delivery_policy_at(&path).unwrap(), CodexDeliveryPolicy::Sender);
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn invalid_reception_settings_are_not_overwritten_or_silently_defaulted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(delivery_policy_at(&path).is_err());
+        assert!(update_setting_at(&path, "enabled", json!(true)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
+        std::fs::write(&path, br#"{"codexDeliveryPolicy":"unknown"}"#).unwrap();
+        assert!(delivery_policy_at(&path).is_err());
+    }
     const A: &str = "10000000-0000-4000-8000-000000000001";
     const B: &str = "20000000-0000-4000-8000-000000000002";
     #[test]

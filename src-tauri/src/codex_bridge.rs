@@ -696,6 +696,7 @@ mod tests {
             created_at: 1,
             detail: None,
             delivery_mode: "steer".into(),
+            requested_delivery_mode: "steer".into(),
             delivery_action: None,
             in_reply_to: None,
         }

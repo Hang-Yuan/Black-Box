@@ -22,6 +22,12 @@ export function ConversationBridgeSetting() {
     catch (e) { setError(String(e)); }
     finally { setBusy(false); }
   };
+  const changePolicy = async (policy: 'sender' | 'autoSteer') => {
+    setBusy(true); setError('');
+    try { setStatus(await bridge.configureCodexDeliveryPolicy(policy)); }
+    catch (e) { setError(String(e)); }
+    finally { setBusy(false); }
+  };
   return <section className="rounded-xl border border-border-subtle bg-bg-secondary/35 p-4 space-y-2" data-testid="conversation-bridge-setting">
     <h3 className="text-[13px] font-semibold text-text-primary">{zh ? 'Codex 双向会话通道' : 'Two-way Codex conversations'}</h3>
     <p className="text-xs text-text-secondary leading-5">{zh
@@ -46,8 +52,24 @@ export function ConversationBridgeSetting() {
                 ? (zh ? '自动引导暂不可用，请检查下面的连接原因。消息仍保留。' : 'Live steering is unavailable. Check the connection detail below; messages are retained.')
                 : (zh ? '当前使用持久队列：目标会话空闲后接收消息。即时引导尚未连接。' : 'Using the persistent queue: messages are received when the target is idle. Live steering is not connected.')
     }</p>}
-    <p className="text-xs text-text-tertiary">{zh ? '默认发送会引导当前回合；明确选择排队的消息会等到目标空闲。审批和压缩期间暂缓投递。' : 'Default delivery steers the current turn. Explicitly queued messages wait until the target is idle. Delivery pauses during approvals and compaction.'}</p>
+    {status?.enabled && <div className="space-y-2">
+      <label className="flex items-center justify-between gap-3 text-xs text-text-primary">
+        {zh ? '发往 Codex 的新消息' : 'New messages sent to Codex'}
+        <select aria-label={zh ? 'Codex 消息接收方式' : 'Codex message reception'}
+          value={status.codexDeliveryPolicy ?? 'sender'} disabled={busy || status.codexDeliveryPolicy == null}
+          onChange={(e) => void changePolicy(e.target.value as 'sender' | 'autoSteer')}
+          className="rounded-lg border border-border-subtle bg-bg-secondary px-2 py-1.5 text-xs disabled:opacity-50">
+          <option value="autoSteer">{zh ? '自动引导当前回合' : 'Automatically steer the current turn'}</option>
+          <option value="sender">{zh ? '遵循发送方安排' : 'Follow the sender’s choice'}</option>
+        </select>
+      </label>
+      <p className="text-xs text-text-tertiary">{status.codexDeliveryPolicy === 'autoSteer'
+        ? (zh ? '收到新消息后自动引导；发送方选择排队时也按此设置处理。选择会在重启后保留，已在队列中的旧消息保持原安排。' : 'New messages steer automatically, including messages the sender asks to queue. This choice persists across restarts. Existing queued messages keep their original delivery mode.')
+        : (zh ? '发送方选择引导时立即接入；选择排队时等待当前回合结束。切换为自动引导可固定由应用决定新消息的接收方式。' : 'Steer requests join the current turn; queue requests wait until it ends. Select automatic steering to apply your reception preference to new messages.')}</p>
+    </div>}
+    <p className="text-xs text-text-tertiary">{zh ? '等待审批或正在压缩时暂缓投递，恢复后继续处理。' : 'Delivery waits during approvals or compaction and continues when the conversation is ready.'}</p>
     {status?.connection?.detail && <p role="alert" className="text-xs text-red-500 break-words">{status.connection.detail}</p>}
+    {status?.deliveryPolicyError && <p role="alert" className="text-xs text-red-500 break-words">{status.deliveryPolicyError}</p>}
     {error && <p role="alert" className="text-xs text-red-500 break-words">{error}</p>}
   </section>;
 }

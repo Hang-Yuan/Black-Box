@@ -13,12 +13,15 @@ assert (profile / '.blackbox-dev-isolated-profile').is_file()
 root = profile / ('steer-' + uuid.uuid4().hex[:8]); root.mkdir(mode=0o700)
 assert len(str(root / 'rpc.sock').encode()) < 100, 'Use a shorter isolated profile path'
 work = pathlib.Path(os.environ['BLACKBOX_DEV_ISOLATION_ROOT']) / ('steer-'+uuid.uuid4().hex[:8]); work.mkdir(parents=True)
-release_model = threading.Event()
+model_gates = {}
 class ModelFixture(BaseHTTPRequestHandler):
  def log_message(self, *_): pass
  def do_POST(self):
-  self.rfile.read(int(self.headers.get('Content-Length','0')))
-  if not release_model.wait(40):
+  request=self.rfile.read(int(self.headers.get('Content-Length','0'))).decode()
+  matches=[gate for thread,gate in model_gates.items() if 'Isolated fixture initial '+thread in request]
+  if len(matches)!=1:
+   self.send_error(400,'Missing isolated thread marker');return
+  if not matches[0].wait(40):
    self.send_error(504); return
   rid='resp_'+uuid.uuid4().hex; mid='msg_'+uuid.uuid4().hex
   text='Isolated fixture response.'
@@ -56,16 +59,23 @@ manifest.chmod(0o600)
 sock=root/'app-server-control/app-server-control.sock'
 (root/'rpc.sock').symlink_to(sock)
 log=(root/'daemon.log').open('wb')
-relay_binary=repo/'src-tauri/target/debug/blackbox'
+relay_binary=pathlib.Path(os.environ.get('BLACKBOX_RELAY_BINARY', str(repo/'src-tauri/target/debug/blackbox')))
 def start_relay():
  return subprocess.Popen([str(relay_binary),'--codex-desktop-relay',str(manifest),'--','-c','features.code_mode_host=true','app-server','--analytics-default-enabled','-c','plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled=true'],cwd=work,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log,text=True,bufsize=1)
 daemon=start_relay()
+def diagnose_processes(label):
+ owner_file=root/'app-server-control/blackbox-relay.json'
+ owned=json.loads(owner_file.read_text()) if owner_file.exists() else {}
+ for role,pid in [('relay',daemon.pid),('executor',owned.get('executorPid'))]:
+  if pid:
+   subprocess.run(['/usr/bin/sample',str(pid),'1','1','-file',str(root/(label+'-'+role+'.sample'))],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
 class StdioClient:
  def __init__(self,p):
-  self.p=p;self.i=0;self.queue=queue_module.Queue()
+  self.p=p;self.i=0;self.queue=queue_module.Queue();self.frames=[]
   def pump():
    for line in p.stdout:
-    try:self.queue.put(json.loads(line))
+    try:
+     frame=json.loads(line);self.frames.append(frame);self.queue.put(frame)
     except Exception:self.queue.put({'bad':line})
    self.queue.put({'eof':True})
   threading.Thread(target=pump,daemon=True).start()
@@ -76,7 +86,18 @@ class StdioClient:
  def call(self,m,p):
   self.i+=1;self.write({'id':self.i,'method':m,'params':p})
   while True:
-   v=self.queue.get(timeout=15)
+   # An unoptimized Rust build hashes the complete signed CLI before spawning
+   # it. Sampling confirmed that this can exceed 15 s; release RPCs keep the
+   # original 15 s bound and all later requests use that same bound.
+   startup=45 if m=='initialize' and relay_binary==repo/'src-tauri/target/debug/blackbox' else 15
+   try:v=self.queue.get(timeout=startup)
+   except queue_module.Empty:
+    diagnostic={'method':m,'relayPid':self.p.pid,'relayExitCode':self.p.poll(),'receivedFrames':self.frames}
+    owner_file=root/'app-server-control/blackbox-relay.json'
+    if owner_file.exists():diagnostic['owner']=json.loads(owner_file.read_text())
+    (root/'rpc-timeout.json').write_text(json.dumps(diagnostic,indent=2)+'\n')
+    diagnose_processes('rpc-timeout')
+    raise TimeoutError('Timed out waiting for '+m+'; see '+str(root/'rpc-timeout.json'))
    if v.get('eof'):raise RuntimeError('relay stdout closed')
    if v.get('bad'):raise RuntimeError('non-JSON relay stdout')
    if v.get('id')==self.i:
@@ -102,9 +123,18 @@ try:
   assert expected in runtime_state, expected
  report['desktopOwnsExecutor']=True
  report['modes']=[]
+ report['normalShutdownSeconds']=[]
  for cycle, history_mode in enumerate(['paginated','legacy','paginated','legacy']):
   if cycle >= 2:
-   owner.p.stdin.close();daemon.wait(timeout=10)
+   shutdown_started=time.monotonic()
+   owner.p.stdin.close()
+   # The native CLI drains its own work after EOF/SIGTERM. Keep a bounded
+   # allowance for that drain and record the actual time; never replace a
+   # still-running executor to make the restart assertion pass.
+   try:daemon.wait(timeout=30)
+   except subprocess.TimeoutExpired:
+    diagnose_processes('shutdown-timeout');raise
+   report['normalShutdownSeconds'].append(time.monotonic()-shutdown_started)
    daemon=start_relay();owner=StdioClient(daemon)
    restarted=json.loads((root/'app-server-control/blackbox-relay.json').read_text())
    assert restarted['desktopPid']==os.getpid() and restarted['relayPid']==daemon.pid
@@ -112,15 +142,17 @@ try:
    assert native_counts()==[1,1,1,1], 'Restart replayed an accepted message'
    assert owner.call('thread/queue/list',{'threadId':target,'limit':10})['data']==[]
    subprocess.run(recovery,cwd=repo,env=test_env,check=True)
-  release_model.clear()
   target=owner.call('thread/start',{'model':'fixture-model','modelProvider':'fixture','cwd':str(work),'approvalPolicy':'never','sandbox':'read-only','historyMode':history_mode})['thread']['id']
-  turn=owner.call('turn/start',{'threadId':target,'input':[{'type':'text','text':'Isolated fixture initial','text_elements':[]}],'clientUserMessageId':str(uuid.uuid4())})['turn']['id']
+  model_gates[target]=threading.Event()
+  turn=owner.call('turn/start',{'threadId':target,'input':[{'type':'text','text':'Isolated fixture initial '+target,'text_elements':[]}],'clientUserMessageId':str(uuid.uuid4())})['turn']['id']
   time.sleep(.1)
   (root/'fixture.json').write_text(json.dumps({'threadId':target,'turnId':turn,'controlSocket':str(published)}))
   test_env=dict(os.environ,BLACKBOX_NATIVE_STEER_ROOT=str(root))
   subprocess.run(build+['--','--exact','--ignored','--nocapture'],cwd=repo,env=test_env,check=True)
   ids=json.loads((root/'steered.json').read_text())
-  release_model.set()
+  policy=json.loads((root/'steer-policy.json').read_text())
+  assert policy['id']==ids[0] and policy['requestedDeliveryMode']=='queue' and policy['deliveryMode']=='steer'
+  model_gates[target].set()
   def native_counts():
    # Legacy history is persisted in JSONL, while paginated history also has
    # a SQLite projection. Require the original active turn in both formats.
@@ -154,23 +186,25 @@ try:
   assert not queue, 'Direct steers must not leave manual queued inputs'
   recovery=build[:-1]+['codex_control::tests::native_shared_executor_receipts','--','--exact','--ignored','--nocapture']
   subprocess.run(recovery,cwd=repo,env=test_env,check=True)
-  # Acceptance can precede model completion. Let this fixture finish before
-  # clearing its shared response gate or testing a normal executor shutdown.
+  # Acceptance can precede model completion. Finish this fixture before normal
+  # shutdown; keep its own gate open for any delayed/cancelled HTTP requests.
   deadline=time.monotonic()+20
   while owner.call('thread/read',{'threadId':target,'includeTurns':False})['thread']['status']['type']!='idle':
    assert time.monotonic()<deadline, 'Fixture turn did not finish before restart'
    time.sleep(.1)
-  report['modes'].append(dict(historyMode=history_mode,afterRestart=cycle>=2,acceptedOnce=counts,pendingNativeQueue=len(queue),explicitQueuePreservedDuringSteering=True,threadId=target,turnId=turn))
+  report['modes'].append(dict(historyMode=history_mode,afterRestart=cycle>=2,acceptedOnce=counts,pendingNativeQueue=len(queue),autoSteerOverridesSenderQueue=True,explicitQueuePreservedDuringSteering=True,threadId=target,turnId=turn))
  report['consecutiveRestarts']=2
  report['restartPreservesReceipts']=True
  # SIGTERM must exit even when the desktop still holds its input pipe open.
- daemon.terminate();daemon.wait(timeout=10)
+ shutdown_started=time.monotonic()
+ daemon.terminate();daemon.wait(timeout=30)
+ report['signalShutdownSeconds']=time.monotonic()-shutdown_started
  report['signalShutdownWithOpenStdin']=True
  report['desktopCliOptionsPreserved']=True
  report['productionSocketValidationApplied']=True
  report['passed']=True
 finally:
- release_model.set()
+ for gate in model_gates.values():gate.set()
  server.shutdown()
 
  if daemon.stdin and not daemon.stdin.closed:daemon.stdin.close()

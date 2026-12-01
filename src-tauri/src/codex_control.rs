@@ -765,7 +765,20 @@ mod tests {
             params![deferred.id, deferred_queue_id]).unwrap();
         let mut ids = Vec::new();
         for i in 0..4 {
-            let m = message(&mut db, thread, &format!("native-{thread}-{i}"));
+            let m = if i == 0 {
+                // Reproduce a model explicitly requesting queue while the user
+                // has chosen automatic reception. The real adapter must steer
+                // this input without a manual click or a second turn.
+                let m = conversation_messages::enqueue_with_policy_at(
+                    &mut db, SOURCE, &format!("codex:{thread}"), "Isolated automatic reception",
+                    &format!("native-{thread}-{i}"), "queue",
+                    crate::desktop_bridge::CodexDeliveryPolicy::AutoSteer,
+                ).unwrap();
+                assert_eq!(m.requested_delivery_mode, "queue");
+                assert_eq!(m.delivery_mode, "steer");
+                std::fs::write(root.join("steer-policy.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+                m
+            } else { message(&mut db, thread, &format!("native-{thread}-{i}")) };
             if i == 3 {
                 // Migrate one v103 queue entry using only the public native API.
                 let queued = control
