@@ -19,6 +19,21 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.109', date: '2026-12-01',
+    highlights: {
+      zh: [
+        '已启用的 Codex 自动连接会在启动时和后台恢复，正常重启后无需手动重新连接',
+        '设置页显示即时引导、自动连接就绪、等待重启和仅排队的实际状态',
+        '修复等待中的排队消息挡住后续即时引导的问题，保留原消息与回执',
+      ],
+      en: [
+        'Restore configured Codex automatic connections on startup and in the background',
+        'Show live steering, ready, restart required, and queue-only connection states',
+        'Let urgent steers pass deferred queue items while preserving messages and receipts',
+      ],
+    },
+  },
+  {
     version: '0.14.108', date: '2026-11-29',
     highlights: {
       zh: [

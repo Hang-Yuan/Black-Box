@@ -22,6 +22,19 @@ async function applyDevLoadDelay(): Promise<void> {
 
 // --- Types ---
 
+export interface DesktopBridgeStatus {
+  enabled: boolean;
+  running: boolean;
+  mcpConfigured: boolean;
+  codexAvailable: boolean;
+  connection?: {
+    state: 'disabled' | 'connected' | 'restartRequired' | 'ready' | 'repairing' | 'needsAttention' | 'queueOnly' | 'unavailable';
+    steeringAvailable?: boolean;
+    automaticReconnect?: boolean;
+    detail?: string | null;
+  };
+}
+
 export interface ConversationMessage {
   id: string;
   sourceId: string;
@@ -1321,9 +1334,9 @@ export const bridge = {
   onSessionGroupsChanged: (callback: () => void) =>
     listen('session-groups-changed', callback),
 
-  desktopBridgeStatus: () => invoke<{ enabled: boolean; running: boolean; mcpConfigured: boolean; codexAvailable: boolean }>('desktop_bridge_status'),
+  desktopBridgeStatus: () => invoke<DesktopBridgeStatus>('desktop_bridge_status'),
   openCodexConversation: (id: string) => invoke<void>('open_codex_conversation', { id }),
-  configureDesktopBridge: (enable: boolean) => invoke<{ enabled: boolean; running: boolean; mcpConfigured: boolean; codexAvailable: boolean }>('configure_desktop_bridge', { enable }),
+  configureDesktopBridge: (enable: boolean) => invoke<DesktopBridgeStatus>('configure_desktop_bridge', { enable }),
   listCodexConversations: (query = '', offset = 0) => invoke<{ conversations: Array<{ id: string; threadId: string; title: string; project: string }>; nextOffset: number | null }>('list_codex_conversations', { query, offset }),
 
   exportSessionOrganization: (path: string) =>

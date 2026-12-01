@@ -7,7 +7,15 @@ export function ConversationBridgeSetting() {
   const [status, setStatus] = useState<Awaited<ReturnType<typeof bridge.desktopBridgeStatus>>>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  useEffect(() => { void bridge.desktopBridgeStatus().then(setStatus).catch((e) => setError(String(e))); }, []);
+  useEffect(() => {
+    let disposed = false;
+    const refresh = () => { void bridge.desktopBridgeStatus().then((value) => {
+      if (!disposed) setStatus(value);
+    }).catch((e) => { if (!disposed) setError(String(e)); }); };
+    refresh();
+    const timer = window.setInterval(refresh, 5000);
+    return () => { disposed = true; window.clearInterval(timer); };
+  }, []);
   const change = async () => {
     setBusy(true); setError('');
     try { setStatus(await bridge.configureDesktopBridge(!status?.enabled)); }
@@ -23,10 +31,23 @@ export function ConversationBridgeSetting() {
       className="rounded-lg border border-border-subtle px-3 py-1.5 text-xs hover:bg-bg-tertiary disabled:opacity-50">
       {busy ? (zh ? '连接设置中…' : 'Updating…') : status?.enabled ? (zh ? '断开通道' : 'Disconnect') : (zh ? '连接 Codex' : 'Connect Codex')}
     </button>
-    {status?.enabled && <p className="text-xs text-text-secondary">{status.running && status.codexAvailable
-      ? (zh ? '本机通道已连接。Codex 当前对话需要重新连接 MCP 后才能看到新增工具。' : 'Local channel connected. Reconnect MCP in the current Codex conversation to load the new tools.')
-      : (zh ? '等待 Codex 桌面连接。未投递消息会保留在回执中。' : 'Waiting for Codex desktop. Undelivered messages remain in the receipt ledger.')}</p>}
-    <p className="text-xs text-text-tertiary">{zh ? '未加载的 Codex 历史会话需先打开一次；等待审批或压缩时暂缓投递。' : 'Open an unloaded Codex conversation once to receive messages. Delivery waits during approvals or compaction.'}</p>
+    {status?.enabled && <p className="text-xs text-text-secondary" role="status">{
+      status.connection?.state === 'connected'
+        ? (status.connection.automaticReconnect
+          ? (zh ? '即时引导已连接，正常重启后会自动恢复。' : 'Live steering is connected and will reconnect on normal launches.')
+          : (zh ? '即时引导已连接，正在恢复下次启动的自动连接。' : 'Live steering is connected. Restoring automatic connection for the next launch.'))
+        : status.connection?.state === 'restartRequired'
+          ? (zh ? '自动连接已配置。当前 Codex 仍使用旧连接；下次正常重启后启用即时引导，之后自动恢复。当前消息按回执保留。' : 'Automatic connection is configured. Restart Codex normally once to enable live steering; later launches reconnect automatically. Current messages remain in their receipt ledger.')
+          : status.connection?.state === 'ready'
+            ? (zh ? '自动连接已就绪。打开 Codex 后会自动连接。' : 'Automatic connection is ready. Opening Codex reconnects automatically.')
+            : status.connection?.state === 'repairing'
+              ? (zh ? '正在恢复自动连接。消息和原回执会保留。' : 'Restoring the automatic connection. Messages and their original receipts are retained.')
+              : status.connection?.state === 'needsAttention'
+                ? (zh ? '自动引导暂不可用，请检查下面的连接原因。消息仍保留。' : 'Live steering is unavailable. Check the connection detail below; messages are retained.')
+                : (zh ? '当前使用持久队列：目标会话空闲后接收消息。即时引导尚未连接。' : 'Using the persistent queue: messages are received when the target is idle. Live steering is not connected.')
+    }</p>}
+    <p className="text-xs text-text-tertiary">{zh ? '默认发送会引导当前回合；明确选择排队的消息会等到目标空闲。审批和压缩期间暂缓投递。' : 'Default delivery steers the current turn. Explicitly queued messages wait until the target is idle. Delivery pauses during approvals and compaction.'}</p>
+    {status?.connection?.detail && <p role="alert" className="text-xs text-red-500 break-words">{status.connection.detail}</p>}
     {error && <p role="alert" className="text-xs text-red-500 break-words">{error}</p>}
   </section>;
 }

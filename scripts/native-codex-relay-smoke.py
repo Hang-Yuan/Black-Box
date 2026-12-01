@@ -84,14 +84,15 @@ class StdioClient:
     return v['result']
 report={'fixtureRoot':str(root),'paidModelCalls':0,'productionMutations':0,'passed':False}
 try:
+ owner=StdioClient(daemon)
  deadline=time.monotonic()+10
  while not sock.exists() and time.monotonic()<deadline: time.sleep(.05)
+ assert sock.exists(), 'Initialized relay did not publish its control socket'
  report['nativeSocketIsSymlink']=sock.is_symlink()
  report['nativeSocketResolvedPath']=str(sock.resolve())
  published_dir=root/'published-control';published_dir.mkdir(mode=0o700)
  published=published_dir/'app-server-control.sock';published.symlink_to(sock.resolve())
  report['validatedSocketIsSymlink']=published.is_symlink()
- owner=StdioClient(daemon)
  ownership=json.loads((root/'app-server-control/blackbox-relay.json').read_text())
  assert ownership['desktopPid']==os.getpid() and ownership['relayPid']==daemon.pid
  executor=ownership['executorPid']
@@ -101,7 +102,16 @@ try:
   assert expected in runtime_state, expected
  report['desktopOwnsExecutor']=True
  report['modes']=[]
- for history_mode in ['paginated','legacy']:
+ for cycle, history_mode in enumerate(['paginated','legacy','paginated','legacy']):
+  if cycle >= 2:
+   owner.p.stdin.close();daemon.wait(timeout=10)
+   daemon=start_relay();owner=StdioClient(daemon)
+   restarted=json.loads((root/'app-server-control/blackbox-relay.json').read_text())
+   assert restarted['desktopPid']==os.getpid() and restarted['relayPid']==daemon.pid
+   assert int(subprocess.check_output(['ps','-p',str(restarted['executorPid']),'-o','ppid=']))==daemon.pid
+   assert native_counts()==[1,1,1,1], 'Restart replayed an accepted message'
+   assert owner.call('thread/queue/list',{'threadId':target,'limit':10})['data']==[]
+   subprocess.run(recovery,cwd=repo,env=test_env,check=True)
   release_model.clear()
   target=owner.call('thread/start',{'model':'fixture-model','modelProvider':'fixture','cwd':str(work),'approvalPolicy':'never','sandbox':'read-only','historyMode':history_mode})['thread']['id']
   turn=owner.call('turn/start',{'threadId':target,'input':[{'type':'text','text':'Isolated fixture initial','text_elements':[]}],'clientUserMessageId':str(uuid.uuid4())})['turn']['id']
@@ -144,12 +154,14 @@ try:
   assert not queue, 'Direct steers must not leave manual queued inputs'
   recovery=build[:-1]+['codex_control::tests::native_shared_executor_receipts','--','--exact','--ignored','--nocapture']
   subprocess.run(recovery,cwd=repo,env=test_env,check=True)
-  report['modes'].append(dict(historyMode=history_mode,acceptedOnce=counts,pendingNativeQueue=len(queue),threadId=target,turnId=turn))
- # Restart only the fixture relay and assert durable acceptance does not replay.
- owner.p.stdin.close();daemon.wait(timeout=10)
- daemon=start_relay();owner=StdioClient(daemon)
- assert native_counts()==[1,1,1,1]
- assert owner.call('thread/queue/list',{'threadId':target,'limit':10})['data']==[]
+  # Acceptance can precede model completion. Let this fixture finish before
+  # clearing its shared response gate or testing a normal executor shutdown.
+  deadline=time.monotonic()+20
+  while owner.call('thread/read',{'threadId':target,'includeTurns':False})['thread']['status']['type']!='idle':
+   assert time.monotonic()<deadline, 'Fixture turn did not finish before restart'
+   time.sleep(.1)
+  report['modes'].append(dict(historyMode=history_mode,afterRestart=cycle>=2,acceptedOnce=counts,pendingNativeQueue=len(queue),explicitQueuePreservedDuringSteering=True,threadId=target,turnId=turn))
+ report['consecutiveRestarts']=2
  report['restartPreservesReceipts']=True
  # SIGTERM must exit even when the desktop still holds its input pipe open.
  daemon.terminate();daemon.wait(timeout=10)

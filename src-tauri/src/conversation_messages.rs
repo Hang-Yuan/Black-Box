@@ -378,6 +378,16 @@ pub(crate) fn enqueue_reply_at(
 }
 
 pub(crate) fn claim_at(db: &Connection, id: &str) -> Result<bool, String> {
+    claim_delivery(db, id, false)
+}
+
+/// Used only after the shared executor confirmed an accepting active turn.
+/// A deliberately deferred native queue item cannot hold an urgent steer.
+pub(crate) fn claim_direct_steer_at(db: &Connection, id: &str) -> Result<bool, String> {
+    claim_delivery(db, id, true)
+}
+
+fn claim_delivery(db: &Connection, id: &str, direct: bool) -> Result<bool, String> {
     // One in-flight delivery per destination. Steers may pass explicitly queued
     // follow-ups, but preserve FIFO among steers; queues preserve overall FIFO.
     let changed = db
@@ -385,12 +395,17 @@ pub(crate) fn claim_at(db: &Connection, id: &str) -> Result<bool, String> {
             "UPDATE peer_messages SET status='dispatching' WHERE id=?1 AND status='queued'
          AND NOT EXISTS(SELECT 1 FROM peer_messages older
            WHERE older.target_id=peer_messages.target_id
-             AND (older.status='dispatching' OR
+             AND ((older.status='dispatching' AND NOT (
+                ?2 AND peer_messages.delivery_mode='steer' AND peer_messages.target_id LIKE 'codex:%'
+                AND older.delivery_mode='queue'
+                AND EXISTS(SELECT 1 FROM codex_queue_handoffs q WHERE q.message_id=older.id
+                    AND q.queue_id IS NOT NULL AND q.accepted_turn_id IS NULL)
+                AND NOT EXISTS(SELECT 1 FROM codex_control_handoffs c WHERE c.message_id=older.id))) OR
                (older.status='uncertain' AND older.id IN
                  (SELECT message_id FROM codex_control_handoffs)) OR
                (older.status='queued' AND older.rowid<peer_messages.rowid
                 AND (peer_messages.delivery_mode='queue' OR older.delivery_mode='steer'))))",
-            [id],
+            params![id, direct],
         )
         .map_err(|e| e.to_string())?;
     Ok(changed == 1)
@@ -695,6 +710,26 @@ mod tests {
         assert!(claim_at(&db, &next.id).unwrap());
         assert!(enqueue_at(&mut db, A, B, "later", "q", "steer").is_err());
         assert!(enqueue_at(&mut db, A, B, "invalid", "x", "interrupt").is_err());
+    }
+
+    #[test]
+    fn live_steer_passes_a_saved_native_queue_without_consuming_or_replaying_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_at(&dir.path().join("mailbox.sqlite")).unwrap();
+        let target = format!("codex:{B}");
+        let queued = enqueue_at(&mut db, A, &target, "after completion", "q", "queue").unwrap();
+        assert!(claim_at(&db, &queued.id).unwrap());
+        let steer = enqueue_at(&mut db, A, &target, "current correction", "s", "steer").unwrap();
+        assert!(!claim_direct_steer_at(&db, &steer.id).unwrap());
+        db.execute("INSERT INTO codex_queue_handoffs(message_id,queue_id) VALUES (?1,'native-queue')", [&queued.id]).unwrap();
+        // Only the active-turn transport can bypass this retained native entry.
+        assert!(!claim_at(&db, &steer.id).unwrap());
+        assert!(claim_direct_steer_at(&db, &steer.id).unwrap());
+        assert_eq!(lookup(&db, &queued.id).unwrap().status, "dispatching");
+        assert_eq!(lookup(&db, &queued.id).unwrap().delivery_mode, "queue");
+        assert!(!claim_direct_steer_at(&db, &steer.id).unwrap());
+        let next = enqueue_at(&mut db, A, &target, "next correction", "s2", "steer").unwrap();
+        assert!(!claim_direct_steer_at(&db, &next.id).unwrap());
     }
 
     #[test]

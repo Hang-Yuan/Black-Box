@@ -12,6 +12,17 @@ mod codex_queue;
 #[cfg(target_os = "macos")]
 mod codex_relay;
 #[cfg(target_os = "macos")]
+mod codex_reconnect;
+#[cfg(target_os = "macos")]
+pub fn maintain_codex_relay() -> Result<serde_json::Value, String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;
+    runtime.block_on(codex_reconnect::maintain())?;
+    Ok(codex_reconnect::status())
+}
+#[cfg(target_os = "macos")]
+pub fn codex_connection_status() -> serde_json::Value { codex_reconnect::status() }
+#[cfg(target_os = "macos")]
 pub fn run_codex_desktop_relay(args: &[String]) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;

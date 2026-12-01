@@ -9,6 +9,19 @@ fn main() {
 
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(target_os = "macos")]
+    if arguments.as_slice() == ["--codex-relay-maintain"] {
+        match blackbox_lib::maintain_codex_relay() {
+            Ok(value) => println!("{value}"),
+            Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+        }
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if arguments.as_slice() == ["--codex-bridge-status"] {
+        println!("{}", blackbox_lib::codex_connection_status());
+        return;
+    }
+    #[cfg(target_os = "macos")]
     if arguments.first().is_some_and(|a| a == "--codex-desktop-relay") {
         if let Err(error) = blackbox_lib::run_codex_desktop_relay(&arguments[1..]) {
             eprintln!("{error}");

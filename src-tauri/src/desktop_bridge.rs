@@ -29,7 +29,7 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 fn root() -> Result<PathBuf, String> {
     Ok(crate::client_runtime::blackbox_dir()?.join("desktop-bridge"))
 }
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     root()
         .ok()
         .and_then(|p| std::fs::read(p.join("settings.json")).ok())
@@ -158,11 +158,18 @@ pub(crate) async fn start(app: AppHandle) -> Result<(), String> {
     RUNNING.store(true, Ordering::SeqCst);
     let task = tokio::spawn(async move {
         let delivery = async {
+            #[cfg(target_os = "macos")]
+            let mut last_maintenance = std::time::Instant::now() - std::time::Duration::from_secs(60);
             loop {
                 if *delivery_stop.borrow() {
                     break;
                 }
                 if enabled() {
+                    #[cfg(target_os = "macos")]
+                    if last_maintenance.elapsed() >= std::time::Duration::from_secs(60) {
+                        let _ = crate::codex_reconnect::maintain().await;
+                        last_maintenance = std::time::Instant::now();
+                    }
                     // Let any claimed send settle before closing. Cancelling its
                     // future could lose the acknowledgement and invite a replay.
                     let _ = crate::codex_bridge::dispatch_pending(&delivery_stop).await;
@@ -203,8 +210,12 @@ fn configured() -> bool {
 
 #[tauri::command]
 pub(crate) fn desktop_bridge_status() -> Value {
+    #[cfg(target_os = "macos")]
+    let connection = crate::codex_reconnect::status();
+    #[cfg(not(target_os = "macos"))]
+    let connection = json!({"state":"queueOnly","codexAvailable":crate::codex_bridge::home().is_ok_and(|p|p.join("ipc/ipc.sock").exists())});
     json!({"enabled":enabled(),"running":RUNNING.load(Ordering::SeqCst),"mcpConfigured":configured(),
-        "codexAvailable":crate::codex_bridge::home().is_ok_and(|p|p.join("ipc/ipc.sock").exists())})
+        "codexAvailable":connection["codexAvailable"],"connection":connection})
 }
 
 fn register_mcp() -> Result<(), String> {
@@ -262,6 +273,8 @@ pub(crate) async fn configure_desktop_bridge(
             .await
             .map_err(|e| e.to_string())??;
         private_write(&root()?.join("settings.json"), br#"{"enabled":true}"#)?;
+        #[cfg(target_os = "macos")]
+        let _ = crate::codex_reconnect::maintain().await;
         start(app).await?;
     } else {
         private_write(&root()?.join("settings.json"), br#"{"enabled":false}"#)?;
@@ -271,6 +284,8 @@ pub(crate) async fn configure_desktop_bridge(
             let _ = server.task.await;
         }
         RUNNING.store(false, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        crate::codex_reconnect::maintain().await?;
     }
     Ok(desktop_bridge_status())
 }

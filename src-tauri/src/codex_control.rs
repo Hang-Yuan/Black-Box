@@ -301,7 +301,7 @@ fn begin(
         if !pending {
             return Ok(false);
         }
-    } else if !conversation_messages::claim_at(&tx, &message.id)? {
+    } else if !conversation_messages::claim_direct_steer_at(&tx, &message.id)? {
         return Ok(false);
     }
     tx.execute(
@@ -747,8 +747,22 @@ mod tests {
             control.state(thread).await.unwrap(),
             Target::Active(turn.into())
         );
-        let mut db = conversation_messages::open_at(&root.join("bridge.db")).unwrap();
+        let mut db = conversation_messages::open_at(&root.join(format!("bridge-{thread}.db"))).unwrap();
         let (_, stop) = tokio::sync::watch::channel(false);
+        // A real, deliberately queued follow-up must stay queued while urgent
+        // steers reach the current turn. It cannot claim the whole destination.
+        let deferred = conversation_messages::enqueue_at(
+            &mut db, SOURCE, &format!("codex:{thread}"), "Isolated deferred follow-up",
+            &format!("deferred-{thread}"), "queue",
+        ).unwrap();
+        assert!(conversation_messages::claim_at(&db, &deferred.id).unwrap());
+        let deferred_native = control.request("thread/queue/add", json!({
+            "threadId":thread,"clientUserMessageId":deferred.id,
+            "input":crate::codex_bridge::peer_input(&deferred)
+        })).await.unwrap();
+        let deferred_queue_id = deferred_native["queuedSubmission"]["id"].as_str().unwrap();
+        db.execute("INSERT INTO codex_queue_handoffs(message_id,queue_id) VALUES (?1,?2)",
+            params![deferred.id, deferred_queue_id]).unwrap();
         let mut ids = Vec::new();
         for i in 0..4 {
             let m = message(&mut db, thread, &format!("native-{thread}-{i}"));
@@ -762,7 +776,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                assert!(conversation_messages::claim_at(&db, &m.id).unwrap());
+                assert!(conversation_messages::claim_direct_steer_at(&db, &m.id).unwrap());
                 db.execute(
                     "INSERT INTO codex_queue_handoffs(message_id,queue_id) VALUES (?1,?2)",
                     params![m.id, queued["queuedSubmission"]["id"].as_str().unwrap()],
@@ -789,7 +803,15 @@ mod tests {
             assert_eq!(receipt.message.status, "delivered");
             assert_eq!(receipt.message.delivery_action.as_deref(), Some("steered"));
             ids.push(m.id);
+            assert_eq!(crate::codex_queue::observe(&root, &deferred).unwrap(),
+                NativeReceipt::Pending(deferred_queue_id.into()));
+            let retained = conversation_messages::receipt_at(&db, SOURCE, &deferred.id).unwrap();
+            assert_eq!(retained.message.status, "dispatching");
+            assert_eq!(retained.message.delivery_mode, "queue");
         }
+        // Remove only this isolated fixture's deferred input before releasing
+        // its loopback model. Production dispatch never changes queued intent.
+        control.request("thread/queue/delete", json!({"threadId":thread,"queuedSubmissionId":deferred_queue_id})).await.unwrap();
         std::fs::write(root.join("steered.json"), serde_json::to_vec(&ids).unwrap()).unwrap();
     }
 
@@ -804,7 +826,8 @@ mod tests {
             serde_json::from_slice(&std::fs::read(root.join("fixture.json")).unwrap()).unwrap();
         let ids: Vec<String> =
             serde_json::from_slice(&std::fs::read(root.join("steered.json")).unwrap()).unwrap();
-        let db = conversation_messages::open_at(&root.join("bridge.db")).unwrap();
+        let thread = fixture["threadId"].as_str().unwrap();
+        let db = conversation_messages::open_at(&root.join(format!("bridge-{thread}.db"))).unwrap();
         for id in ids {
             let receipt = conversation_messages::receipt_at(&db, SOURCE, &id).unwrap();
             assert_eq!(
