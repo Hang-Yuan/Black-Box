@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import type { SessionListItem } from '../lib/tauri-bridge';
 
-export interface ReplyCursor { id: string; at: number }
+export interface ReplyCursor { id: string; at: number; recordUuid?: string; legacyId?: string }
 export interface ConversationReadEntry { latest: ReplyCursor | null; readId: string | null }
 interface ReadState {
   activatedAt: number;
@@ -17,7 +17,13 @@ type StorageLike = Pick<Storage, 'getItem' | 'setItem'>;
 
 function validReply(value: any): value is ReplyCursor {
   return value && typeof value.id === 'string' && value.id.length > 0
-    && Number.isFinite(value.at) && value.at >= 0;
+    && Number.isFinite(value.at) && value.at >= 0
+    && (value.recordUuid === undefined || typeof value.recordUuid === 'string')
+    && (value.legacyId === undefined || typeof value.legacyId === 'string');
+}
+
+function sameRecord(left: ReplyCursor | null | undefined, right: ReplyCursor): boolean {
+  return !!left?.recordUuid && left.recordUuid === right.recordUuid;
 }
 
 export function hasUnreadReply(entry: ConversationReadEntry | undefined): boolean {
@@ -60,9 +66,21 @@ export function createConversationReadStore(storage?: StorageLike, now = Date.no
           // replies arriving after feature activation remain unread, even offline.
           next[session.id] = { latest: reply, readId: reply && reply.at < activatedAt ? reply.id : null };
           changed = true;
-        } else if (reply && reply.id !== existing.latest?.id && reply.at >= (existing.latest?.at ?? 0)) {
-          next[session.id] = { ...existing, latest: reply };
-          changed = true;
+        } else if (reply) {
+          const latest = existing.latest;
+          const same = sameRecord(latest, reply);
+          const repairLegacy = !!latest && !latest.recordUuid && !!reply.legacyId && reply.legacyId === latest.id;
+          // Native block numbering is authoritative for the same record, even
+          // when a live arrival timestamp was a few ms later than JSONL time.
+          if (same || repairLegacy || reply.at >= (latest?.at ?? 0)) {
+            const corrected = { ...reply, at: same || repairLegacy || latest?.id === reply.id
+              ? Math.max(reply.at, latest?.at ?? 0) : reply.at };
+            const readId = same && existing.readId === latest?.id ? reply.id : existing.readId;
+            if (JSON.stringify(latest) !== JSON.stringify(corrected) || readId !== existing.readId) {
+              next[session.id] = { latest: corrected, readId };
+              changed = true;
+            }
+          }
         }
       }
       // Also persist the activation boundary when there are no sessions yet.
@@ -72,8 +90,18 @@ export function createConversationReadStore(storage?: StorageLike, now = Date.no
     observeReply: (sessionId, reply) => {
       const previous = get().entries;
       const existing = previous[sessionId];
-      if (!validReply(reply) || existing?.latest?.id === reply.id
+      if (!validReply(reply) || sameRecord(existing?.latest, reply)
         || (existing?.latest && reply.at < existing.latest.at)) return;
+      // Live SDK events may omit apiBlockIndex. Keep the disk cursor when its
+      // UUID identifies the same row; enrich old same-ID cursors without unread.
+      if (existing?.latest?.id === reply.id) {
+        if (!reply.recordUuid || existing.latest.recordUuid) return;
+        const next = { ...previous, [sessionId]: { ...existing,
+          latest: { ...existing.latest, recordUuid: reply.recordUuid } } };
+        persist(next);
+        set({ entries: next });
+        return;
+      }
       const next = { ...previous, [sessionId]: { latest: reply, readId: existing?.readId ?? null } };
       persist(next);
       set({ entries: next });

@@ -1,5 +1,5 @@
 import { useChatStore, type ChatMessage } from '../stores/chatStore';
-import { useConversationReadStore } from '../stores/conversationReadStore';
+import { useConversationReadStore, type ReplyCursor } from '../stores/conversationReadStore';
 
 export function isUnreadReplyCandidate(message: ChatMessage): boolean {
   return message.role === 'assistant' && message.type === 'text'
@@ -7,6 +7,11 @@ export function isUnreadReplyCandidate(message: ChatMessage): boolean {
     && !message.isApiErrorMessage && message.presentation !== 'diagnostic'
     && message.responseContext?.kind !== 'monitor-progress'
     && (message.subAgentDepth ?? 0) === 0 && !!message.content.trim();
+}
+
+export function matchesReplyCursor(message: ChatMessage, cursor: ReplyCursor): boolean {
+  return isUnreadReplyCandidate(message) && (message.id === cursor.id
+    || (!!cursor.recordUuid && cursor.recordUuid === message.assistantRecordUuid));
 }
 
 /** Observe every tab, including replies arriving while Settings/Task Center is
@@ -19,7 +24,8 @@ export function startConversationUnreadTracking(): () => void {
       for (let index = tab.messages.length - 1; index >= 0; index--) {
         const message = tab.messages[index];
         if (!isUnreadReplyCandidate(message)) continue;
-        useConversationReadStore.getState().observeReply(id, { id: message.id, at: message.timestamp });
+        useConversationReadStore.getState().observeReply(id, { id: message.id, at: message.timestamp,
+          ...(message.assistantRecordUuid ? { recordUuid: message.assistantRecordUuid } : {}) });
         break;
       }
     }

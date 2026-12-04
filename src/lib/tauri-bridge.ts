@@ -120,7 +120,7 @@ export interface SessionListItem {
   cliResumeId: string | null;
   createdFromId?: string | null;
   /** Latest public lead answer, independent of tool/file activity. */
-  latestReply?: { id: string; at: number } | null;
+  latestReply?: { id: string; at: number; recordUuid?: string; legacyId?: string } | null;
 }
 
 export interface SessionFileRevision {

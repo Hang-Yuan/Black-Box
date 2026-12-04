@@ -1,6 +1,6 @@
 ---
 title: Conversation unread replies
-date: 2026-10-18
+date: 2026-12-04
 status: implemented
 ---
 
@@ -28,7 +28,12 @@ execution failures retain their existing activity/diagnostic surfaces.
 
 `session_unread.rs` projects the newest final-answer ID and timestamp from the
 native JSONL. It tracks input provenance and accounts for removed thinking
-blocks so IDs match the frontend message loader. A per-file append cache reads
+blocks and native `apiBlockIndex` so IDs match the frontend message loader.
+Single-text wrappers also carry their native UUID, allowing the visible live
+row and disk row to match when the SDK omits the block index. The native cursor
+corrects historical block IDs without treating that repair as proof of reading;
+a recorded UUID can transfer an existing read receipt to the corrected ID.
+Older live arrival timestamps do not prevent correction of the same answer. A per-file append cache reads
 only new complete lines after initial indexing; truncation and a changed append
 boundary reset the cache. No message body or private reasoning is returned.
 

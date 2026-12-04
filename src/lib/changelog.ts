@@ -19,6 +19,15 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.111', date: '2026-12-04',
+    highlights: {
+      zh: ['修复旧对话看过后蓝色未读标记无法消除的问题',
+        '修复切换对话或刷新列表时已读蓝点重新出现，保留重启后的已读状态'],
+      en: ['Clear unread dots correctly after viewing older conversations',
+        'Preserve read receipts across conversation switching, list refreshes, and restarts'],
+    },
+  },
+  {
     version: '0.14.110', date: '2026-12-01',
     highlights: {
       zh: ['新增 Codex 消息接收方式：自动引导当前回合，或遵循发送方安排',

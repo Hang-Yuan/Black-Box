@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CONVERSATION_READ_KEY, createConversationReadStore, hasUnreadReply, useConversationReadStore } from '../../stores/conversationReadStore';
-import { isReplyVisible, isUnreadReplyCandidate, startConversationUnreadTracking } from '../conversation-unread';
+import { isReplyVisible, isUnreadReplyCandidate, matchesReplyCursor, startConversationUnreadTracking } from '../conversation-unread';
 import { useChatStore, type ChatMessage } from '../../stores/chatStore';
 import { useSessionStore } from '../../stores/sessionStore';
 import { bridge } from '../tauri-bridge';
+import { parseSessionMessages } from '../session-loader';
 
 const reply = (id: string, at: number) => ({ id, at });
 const message = (id: string, overrides: Partial<ChatMessage> = {}): ChatMessage => ({
@@ -20,6 +21,73 @@ beforeEach(() => {
 afterEach(() => { stop?.(); stop = undefined; vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('durable conversation unread receipts', () => {
+  it('keeps five dated conversations independent across the reported switching order and restart', () => {
+    const ids = ['four-days', 'three-days', 'two-days', 'yesterday', 'today'];
+    const entries = Object.fromEntries(ids.map((id, i) => [id, {
+      latest: reply(`${id}_text_0`, 2_000 + i * 1_000 + (i === 1 ? 9 : 0)),
+      readId: i === 1 ? 'earlier_text_0' : `${id}_text_${i === 3 ? 0 : 1}`,
+    }]));
+    localStorage.setItem(CONVERSATION_READ_KEY, JSON.stringify({ version: 1, activatedAt: 100, entries }));
+    const store = createConversationReadStore(localStorage);
+    const sessions = ids.map((id, i) => ({ id, latestReply: {
+      id: `${id}_text_${i === 3 ? 0 : 1}`, at: 2_000 + i * 1_000,
+      recordUuid: `${id}-record`, ...(i === 3 ? {} : { legacyId: `${id}_text_0` }),
+    } }));
+    store.getState().observeSessions(sessions);
+    expect(ids.map(id => hasUnreadReply(store.getState().entries[id]))).toEqual([false, true, false, false, false]);
+    for (const i of [2, 3, 4, 1, 0, 4, 2, 1]) {
+      store.getState().markRead(ids[i], sessions[i].latestReply.id);
+      store.getState().observeSessions(sessions);
+    }
+    const restarted = createConversationReadStore(localStorage);
+    restarted.getState().observeSessions(sessions);
+    expect(ids.map(id => hasUnreadReply(restarted.getState().entries[id]))).toEqual(ids.map(() => false));
+    restarted.getState().observeReply('today', reply('genuinely-new-answer', 8_000));
+    expect(ids.map(id => hasUnreadReply(restarted.getState().entries[id]))).toEqual([false, false, false, false, true]);
+  });
+
+  it('repairs an installed legacy cursor even when the live receipt was a few milliseconds later', () => {
+    localStorage.setItem(CONVERSATION_READ_KEY, JSON.stringify({ version: 1, activatedAt: 100, entries: {
+      old: { latest: reply('answer_text_0', 2_009), readId: 'answer_text_1' },
+      unseen: { latest: reply('new_text_0', 3_009), readId: 'earlier_text_0' },
+    } }));
+    const store = createConversationReadStore(localStorage);
+    const sessions = [
+      { id: 'old', latestReply: { id: 'answer_text_1', at: 2_000, recordUuid: 'record', legacyId: 'answer_text_0' } },
+      { id: 'unseen', latestReply: { id: 'new_text_1', at: 3_000, recordUuid: 'new-record', legacyId: 'new_text_0' } },
+    ];
+    store.getState().observeSessions(sessions);
+    expect(store.getState().entries.old.latest?.id).toBe('answer_text_1');
+    expect(hasUnreadReply(store.getState().entries.old)).toBe(false);
+    expect(store.getState().entries.unseen.latest?.id).toBe('new_text_1');
+    expect(hasUnreadReply(store.getState().entries.unseen)).toBe(true);
+    const restarted = createConversationReadStore(localStorage);
+    restarted.getState().observeSessions(sessions);
+    expect(hasUnreadReply(restarted.getState().entries.old)).toBe(false);
+    expect(hasUnreadReply(restarted.getState().entries.unseen)).toBe(true);
+  });
+
+  it('keeps a read live answer read through native refresh and later live updates with the same record UUID', () => {
+    stop = startConversationUnreadTracking();
+    const chat = useChatStore.getState();
+    chat.ensureTab('live');
+    const raw = { type: 'assistant', uuid: 'same-record', timestamp: 2_009,
+      message: { id: 'answer', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Answer' }] } };
+    chat.addMessage('live', parseSessionMessages([raw]).messages[0]);
+    useConversationReadStore.getState().markRead('live', 'answer_text_0');
+    const native = { id: 'answer_text_1', at: 2_000, recordUuid: raw.uuid, legacyId: 'answer_text_0' };
+    useConversationReadStore.getState().observeSessions([{ id: 'live', latestReply: native }]);
+    expect(useConversationReadStore.getState().entries.live.latest?.id).toBe('answer_text_1');
+    expect(hasUnreadReply(useConversationReadStore.getState().entries.live)).toBe(false);
+    chat.updateMessage('live', 'answer_text_0', { content: 'Answer, with a file link' });
+    expect(useConversationReadStore.getState().entries.live.latest?.id).toBe('answer_text_1');
+    expect(hasUnreadReply(useConversationReadStore.getState().entries.live)).toBe(false);
+    useConversationReadStore.getState().observeSessions([{ id: 'live', latestReply: {
+      id: 'answer_text_2', at: 2_100, recordUuid: 'distinct-record', legacyId: 'answer_text_0',
+    } }]);
+    expect(hasUnreadReply(useConversationReadStore.getState().entries.live)).toBe(true);
+  });
+
   it('baselines old history on upgrade while recognizing new replies on first load', () => {
     const store = createConversationReadStore(localStorage, 1_000);
     store.getState().observeSessions([
@@ -96,6 +164,14 @@ describe('durable conversation unread receipts', () => {
 });
 
 describe('live answers and reading visibility', () => {
+  it('locates the visible live row by native record UUID without consuming another text block', () => {
+    const cursor = { id: 'answer_text_1', at: 2_000, recordUuid: 'record' };
+    expect(matchesReplyCursor(message('answer_text_0', { assistantRecordUuid: 'record' }), cursor)).toBe(true);
+    expect(matchesReplyCursor(message('answer_text_0', { assistantRecordUuid: 'different' }), cursor)).toBe(false);
+    expect(matchesReplyCursor(message('answer_text_0'), cursor)).toBe(false);
+    expect(matchesReplyCursor(message('answer_text_1'), cursor)).toBe(true);
+    expect(matchesReplyCursor(message('answer_text_0', { assistantRecordUuid: 'record', isPartial: true }), cursor)).toBe(false);
+  });
   it('tracks a background tab and a final upgrade without relying on process exit', () => {
     stop = startConversationUnreadTracking();
     const chat = useChatStore.getState();

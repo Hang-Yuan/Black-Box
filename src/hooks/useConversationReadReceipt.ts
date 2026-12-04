@@ -1,5 +1,5 @@
 import { useEffect, type RefObject } from 'react';
-import { isReplyVisible, isUnreadReplyCandidate } from '../lib/conversation-unread';
+import { isReplyVisible, matchesReplyCursor } from '../lib/conversation-unread';
 import type { ChatMessage } from '../stores/chatStore';
 import { hasUnreadReply, useConversationReadStore } from '../stores/conversationReadStore';
 
@@ -13,14 +13,14 @@ export function useConversationReadReceipt(
   enabled = true,
 ) {
   const entry = useConversationReadStore((state) => sessionId ? state.entries[sessionId] : undefined);
-  const renderedReplyId = entry?.latest && renderedMessages.some((message) =>
-    message.id === entry.latest?.id && isUnreadReplyCandidate(message)) ? entry.latest.id : null;
+  const renderedReplyId = entry?.latest ? renderedMessages.find((message) =>
+    matchesReplyCursor(message, entry.latest!))?.id : undefined;
   useEffect(() => {
     const root = scrollRef.current;
     const replyId = entry?.latest?.id;
     if (!enabled || !root || !sessionId || !replyId || !renderedReplyId || !hasUnreadReply(entry)) return;
     const target = Array.from(root.querySelectorAll<HTMLElement>('[data-conversation-reply-id]'))
-      .find((element) => element.dataset.conversationReplyId === replyId);
+      .find((element) => element.dataset.conversationReplyId === renderedReplyId);
     if (!target) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const check = () => {

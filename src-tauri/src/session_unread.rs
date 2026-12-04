@@ -15,6 +15,12 @@ use std::{
 pub struct ReplyCursor {
     pub id: String,
     pub at: u64,
+    #[serde(rename = "recordUuid", skip_serializing_if = "Option::is_none")]
+    pub record_uuid: Option<String>,
+    // The cursor emitted before apiBlockIndex was honored. This only repairs
+    // the latest pointer; it is not evidence that the user read this answer.
+    #[serde(rename = "legacyId", skip_serializing_if = "Option::is_none")]
+    pub legacy_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -153,16 +159,28 @@ impl Projection {
         let Some(at) = at else {
             return;
         };
-        // load_session removes thinking before the TS loader numbers blocks.
+        // Match assistantTextMessageId in the session loader: JSONL can split
+        // one API message into records whose local index is always zero.
+        let offset = event["apiBlockIndex"].as_u64().unwrap_or(0);
         let id = id.trim().to_owned();
         let projected = crate::conversation_projection::without_thinking(event);
         if let Some(blocks) = projected["message"]["content"].as_array() {
+            let record_uuid = (blocks.iter().filter(|b| b["type"] == "text").count() == 1)
+                .then(|| {
+                    projected["uuid"]
+                        .as_str()
+                        .filter(|id| !id.trim().is_empty())
+                })
+                .flatten()
+                .map(str::to_owned);
             for (index, block) in blocks.iter().enumerate() {
                 if block["type"] == "text" && block["text"].as_str().is_some_and(public_text) {
                     if self.latest.as_ref().is_none_or(|latest| at >= latest.at) {
                         self.latest = Some(ReplyCursor {
-                            id: format!("{id}_text_{index}"),
+                            id: format!("{id}_text_{}", offset.saturating_add(index as u64)),
                             at,
+                            record_uuid: record_uuid.clone(),
+                            legacy_id: (offset > 0).then(|| format!("{id}_text_{index}")),
                         });
                     }
                 }
@@ -258,6 +276,8 @@ mod tests {
         let expected = ReplyCursor {
             id: "first_text_0".into(),
             at: 10,
+            record_uuid: None,
+            legacy_id: None,
         };
         let mut progress = answer("progress", 20);
         progress["message"]["stop_reason"] = "tool_use".into();
@@ -313,6 +333,34 @@ mod tests {
             CacheEntry::default().read(&path).unwrap().unwrap().id,
             "complete_text_0"
         );
+    }
+
+    #[test]
+    fn split_native_text_uses_the_same_slot_as_the_session_loader() {
+        let mut projection = Projection::default();
+        projection.ingest(
+            json!({"type":"assistant", "uuid":"answer-record", "timestamp":30,
+            "apiBlockIndex":1, "message":{"id":"answer", "stop_reason":"end_turn",
+            "content":[{"type":"text", "text":"Visible answer"}]}}),
+        );
+        let cursor = serde_json::to_value(projection.latest.unwrap()).unwrap();
+        assert_eq!(cursor["id"], "answer_text_1");
+        assert_eq!(cursor["recordUuid"], "answer-record");
+        assert_eq!(cursor["legacyId"], "answer_text_0");
+    }
+
+    #[test]
+    fn multiple_text_blocks_keep_distinct_slots_without_a_shared_record_alias() {
+        let mut projection = Projection::default();
+        projection.ingest(
+            json!({"type":"assistant", "uuid":"two-blocks", "timestamp":30,
+            "apiBlockIndex":2, "message":{"id":"answer", "stop_reason":"end_turn",
+            "content":[{"type":"text", "text":"First"}, {"type":"text", "text":"Second"}]}}),
+        );
+        let cursor = serde_json::to_value(projection.latest.unwrap()).unwrap();
+        assert_eq!(cursor["id"], "answer_text_3");
+        assert!(cursor["recordUuid"].is_null());
+        assert_eq!(cursor["legacyId"], "answer_text_1");
     }
 
     #[test]
