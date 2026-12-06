@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdirSync, writeFileSync, realpathSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -38,13 +38,14 @@ const server = createServer(async (request, response) => {
   const lastText = typeof last === 'string' ? last : (last || []).filter(x => x.type === 'text').map(x => x.text).join('\n');
   const isCompact = lastText.includes('Black Box automatic compaction budget:');
   const isSummary = isCompact || /summari[sz]e|summary of.*conversation|detailed summary/i.test(lastText);
-  calls.push({ isCompact, isSummary, maxTokens: payload.max_tokens, messageCount: messages.length });
+  const requestsAnalysis = /wrap your analysis|<analysis>|<thinking>/i.test(lastText);
+  calls.push({ isCompact, isSummary, requestsAnalysis, maxTokens: payload.max_tokens, messageCount: messages.length });
   let content;
   let stop = 'end_turn';
   let inputTokens = 1000;
   if (isSummary) {
     compactSeen = true;
-    compactBudgetSeen ||= isCompact && lastText.includes('1000 tokens in total, including any analysis');
+    compactBudgetSeen ||= isCompact && lastText.includes('1000 tokens in total.');
     content = { type: 'text', text: '<summary>Task: read fixture.txt, then report SYNTHETIC_PENDING_ITEM_42. The file was read. Only reporting remains. No business task is authorized.</summary>' };
     // Reproduce the incident when the native summary has no bounded guidance.
     if (!isCompact) stop = 'max_tokens';
@@ -84,6 +85,7 @@ const env = {
   DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   CLAUDE_CODE_AUTO_COMPACT_WINDOW: '100000', BLACKBOX_COMPACT_SUMMARY_TOKENS: '1000',
   CLAUDE_CODE_MAX_OUTPUT_TOKENS: '32000',
+  ...(control ? {} : { CLAUDE_CODE_CURRIED_TRINKET: readFileSync(new URL('../src-tauri/resources/compaction-summary.txt', import.meta.url), 'utf8').replace('{{budget}}', '1000') }),
 };
 const settings = { hooks: { PreCompact: control ? [] : [{ matcher: 'auto', hooks: [{ type: 'command', command: binary, args: ['--compaction-hook'], timeout: 5 }] }] } };
 const args = ['-p', 'Read fixture.txt, then report its marker. This is a synthetic offline test.', '--model', 'claude-sonnet-4-6',
@@ -120,6 +122,7 @@ try {
     assert.equal(report.boundarySeen, true, 'Native compaction must complete');
     assert.equal(report.resultSucceeded, true, 'Original task must continue after compaction');
     assert.equal(report.firstToolCallCount, 1, 'Completed work must not be replayed');
+    assert(calls.filter(call => call.isSummary).every(call => !call.requestsAnalysis), 'Summary must request work facts only');
     assert(!calls.some(call => call.responseStopReason === 'max_tokens'));
   }
 } finally {

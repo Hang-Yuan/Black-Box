@@ -6,10 +6,11 @@ import { useSessionStore } from '../../stores/sessionStore';
 import { useAgentStore } from '../../stores/agentStore';
 import { ActivityIndicator } from '../../components/chat/ChatPanel';
 import { projectCompactionEvent } from '../compaction-state';
+import { bridge } from '../tauri-bridge';
 
 vi.mock('../tauri-bridge', async (original) => {
   const actual = await original<typeof import('../tauri-bridge')>();
-  return { ...actual, bridge: { ...actual.bridge, loadSession: vi.fn(async () => []),
+  return { ...actual, bridge: { ...actual.bridge, sendStdin: vi.fn(async () => {}), loadSession: vi.fn(async () => []),
     getSessionFileRevision: vi.fn(async () => ({ bytes: 0, modifiedMs: 1 })), listSessions: vi.fn(async () => []) } };
 });
 
@@ -25,6 +26,10 @@ function Harness() {
 
 const start = { type: 'system', subtype: 'status', status: 'compacting', compact_output_chars: 0 };
 const success = { type: 'system', subtype: 'status', status: null, compact_result: 'success' };
+// Native CLI 2.1.330's refusal receipt has is_error:false and subtype:success.
+const refusedResult = { type: 'result', local_command: 'compact', is_error: false, subtype: 'success',
+  result: 'Error during compaction: API Error: safeguards flagged this message. Details: `[reasoning_extraction]`',
+  num_turns: 0 };
 // Captured from CLI 2.1.303 against the loopback synthetic provider. No model calls.
 const boundary = { type: 'system', subtype: 'compact_boundary', uuid: 'compact-1',
   compact_metadata: { trigger: 'auto', pre_tokens: 180080, post_tokens: 570,
@@ -44,6 +49,7 @@ function view(tab = 'front') {
 
 describe('native compaction lifecycle', () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     vi.useFakeTimers(); vi.setSystemTime(new Date('2026-10-19T10:45:00Z'));
     vi.stubGlobal('window', { setTimeout, clearTimeout });
     useChatStore.setState({ tabs: new Map(), sessionCache: new Map() });
@@ -95,6 +101,53 @@ describe('native compaction lifecycle', () => {
     expect(state.messages[0]).toMatchObject({ role: 'system', presentation: 'diagnostic' });
     expect(state.messages[0].content).toContain('Summary exceeded max_tokens');
     expect(state.sessionStatus).toBe('running'); // failure is not permission to interrupt the task
+  });
+
+  it.each(['front', 'back'])('settles a refused native /compact on %s without a false final answer or duplicate error', (tab) => {
+    const store = useChatStore.getState();
+    store.addMessage(tab, { id: 'cmd', role: 'system', type: 'text', content: '/compact',
+      commandType: 'processing', commandCompleted: false, timestamp: Date.now() });
+    store.setSessionMeta(tab, { pendingCommandMsgId: 'cmd' });
+    send(tab, start);
+    send(tab, { type: 'system', subtype: 'status', status: null, compact_result: 'failed', compact_error: refusedResult.result });
+    send(tab, refusedResult);
+    const state = store.getTab(tab)!;
+    expect(state.sessionStatus).toBe('error');
+    expect(state.sessionMeta).toMatchObject({ compaction: { phase: 'failed', outcome: 'failed' },
+      contextInputTokens: 180080, stdinId: `pipe-${tab}` });
+    expect(state.sessionMeta.pendingCommandMsgId).toBeUndefined();
+    expect(state.messages.find(m => m.id === 'cmd')?.commandCompleted).toBe(true);
+    expect(state.messages.filter(m => m.presentation === 'diagnostic')).toHaveLength(1);
+    expect(state.messages.some(m => m.isFinalResponse)).toBe(false);
+  });
+
+  it.each(['front', 'back'])('recognizes a result-only compact failure on %s', (tab) => {
+    send(tab, refusedResult);
+    const state = useChatStore.getState().getTab(tab)!;
+    expect(state.sessionStatus).toBe('error');
+    expect(state.sessionMeta.compaction).toMatchObject({ phase: 'failed', outcome: 'failed' });
+    expect(state.messages).toHaveLength(1);
+    expect(state.messages[0]).toMatchObject({ role: 'system', presentation: 'diagnostic' });
+  });
+
+  it.each(['front', 'back'])('restores the pending prompt after failed preflight compaction on %s without sending it or clearing occupancy', (tab) => {
+    useChatStore.getState().setSessionMeta(tab, { preflightPrompt: 'Continue the existing task', recoveryPhase: 'compacting' });
+    send(tab, start); send(tab, refusedResult);
+    const state = useChatStore.getState().getTab(tab)!;
+    expect(state.inputDraft).toBe('Continue the existing task');
+    expect(state.sessionStatus).toBe('error');
+    expect(state.sessionMeta.contextInputTokens).toBe(180080);
+    expect(state.sessionMeta.preflightPrompt).toBeUndefined();
+    expect(state.messages).toHaveLength(1);
+    expect(bridge.sendStdin).not.toHaveBeenCalled();
+  });
+
+  it('keeps a quoted compaction error in an ordinary answer from changing session outcome', () => {
+    send('front', { ...refusedResult, local_command: undefined });
+    const state = useChatStore.getState().getTab('front')!;
+    expect(state.sessionStatus).toBe('completed');
+    expect(state.sessionMeta.compaction).toBeUndefined();
+    expect(state.messages[0].isFinalResponse).toBe(true);
   });
 
   it.each(['front', 'back'])('uses the %s captured boundary before resuming, without zeroing context', (tab) => {

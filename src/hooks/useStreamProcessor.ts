@@ -1,5 +1,5 @@
 import { projectExecutionEvent } from '../lib/execution-state';
-import { isCompactionActive, isCompactionEvent, projectCompactionEvent } from '../lib/compaction-state';
+import { isCompactionActive, isCompactionEvent, nativeCompactFailure, normalizeCompactResult, projectCompactionEvent } from '../lib/compaction-state';
 import { pendingMessageFiles, pendingMessagePresentation } from '../lib/user-message-content';
 import { assistantMessageSemantics, assistantTextMessageId, assistantTextRecordUuid, findResultTextMessage, logicalAssistantMessageId, responseContextForEvent, sameAssistantTextRecord } from '../lib/message-semantics';
 import { useCallback, useRef, type MutableRefObject } from 'react';
@@ -436,15 +436,20 @@ function handlePreflightCompactResult(tabId: string, msg: any): boolean {
   const prompt = meta.preflightPrompt;
   const stdinId = msg.__stdinId ?? meta.stdinId;
   completePendingCommand(tabId, { output: msg.subtype === 'success' ? t('chat.autoCompacted') : String(msg.result ?? 'Compact failed') });
-  store.setSessionMeta(tabId, { preflightPrompt: undefined, recoveryPhase: 'resuming', inputTokens: 0, contextInputTokens: 0, contextOutputTokens: 0, lastProgressAt: Date.now() });
+  store.setSessionMeta(tabId, { preflightPrompt: undefined });
   const fail = (error: unknown) => {
     const draft = store.getTab(tabId)?.inputDraft ?? '';
     store.setInputDraft(tabId, [prompt, draft].filter(Boolean).join('\n\n'));
     store.setSessionMeta(tabId, { recoveryPhase: undefined });
     store.setSessionStatus(tabId, 'error');
-    store.addMessage(tabId, { id: generateMessageId(), role: 'system', type: 'text', content: String(error), timestamp: Date.now() });
+    if (!nativeCompactFailure(msg) || store.getTab(tabId)?.sessionMeta.compaction?.outcome !== 'failed') {
+      store.addMessage(tabId, { id: generateMessageId(), role: 'system', type: 'text', content: String(error), timestamp: Date.now() });
+    }
   };
   if (msg.subtype !== 'success' || !stdinId) { fail(msg.result ?? 'Compact failed; input restored'); return true; }
+  // Occupancy comes from the native compact boundary; never invent an empty
+  // context, especially when the summary request failed.
+  store.setSessionMeta(tabId, { recoveryPhase: 'resuming', inputTokens: 0, lastProgressAt: Date.now() });
   store.setSessionStatus(tabId, 'running');
   bridge.sendStdin(stdinId, prompt).catch(fail);
   return true;
@@ -1481,6 +1486,7 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
    * Handle stream messages for a background (non-active) tab — route to cache.
    */
   const handleBackgroundStreamMessage = useCallback((msg: any, tabId: string) => {
+    msg = normalizeCompactResult(msg);
     const store = useChatStore.getState();
 
     // Ownership guard: reject stale messages from old processes (F5 fix).
@@ -2260,7 +2266,7 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
             emptyTerminalRecoveryAfterCompact: undefined,
           });
         }
-        if (bgResultDisplayText && !isCliPlaceholder(bgResultDisplayText)) {
+        if (bgResultDisplayText && !nativeCompactFailure(msg) && !isCliPlaceholder(bgResultDisplayText)) {
           // Only add if not already delivered via 'assistant' event
           const bgTab = store.getTab(tabId);
           const bgDuplicate = findResultTextMessage(bgTab?.messages ?? [], bgResultDisplayText, bgTab?.sessionMeta.responseContext);
@@ -2477,6 +2483,7 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
    * Handle stream messages for the foreground (active) tab.
    */
   const handleStreamMessage = useCallback((msg: any) => {
+    msg = normalizeCompactResult(msg);
     if (!msg || !msg.type) return;
 
     try { // P1-4: error boundary — prevent uncaught exceptions from crashing the stream pipeline
@@ -3781,7 +3788,7 @@ export function useStreamProcessor(config: StreamProcessorConfig) {
         // AND there's no pending command card (which already displays the output).
         // S18: CLI-internal placeholders (e.g. "No response requested.") must
         // not surface to the user.
-        if (resultDisplayText && !pendingCmdMsgId && !isCliPlaceholder(resultDisplayText)) {
+        if (resultDisplayText && !nativeCompactFailure(msg) && !pendingCmdMsgId && !isCliPlaceholder(resultDisplayText)) {
           const currentMessages = (useChatStore.getState().getTab(tabId)?.messages ?? []);
           const context = useChatStore.getState().getTab(tabId)?.sessionMeta.responseContext;
           const duplicate = findResultTextMessage(currentMessages, resultDisplayText, context);

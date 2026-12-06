@@ -1,5 +1,6 @@
 import type { ChatMessage } from '../stores/chatStore';
 import { isForwardedSubagentEvent, messageTextContent } from './agent-lifecycle';
+import { nativeCompactFailure } from './compaction-state';
 
 /** The input that caused a reply, independent of the provider's stop reason. */
 export interface ResponseContext {
@@ -94,6 +95,7 @@ export function responseContextForEvent(
 export function assistantMessageSemantics(event: any, responseContext?: ResponseContext) {
   const result = event?.type === 'result';
   const isApiErrorMessage = event?.isApiErrorMessage === true
+    || Boolean(nativeCompactFailure(event))
     || (result && (event.is_error === true || event.subtype !== 'success'));
   const nativeStopReason: string | undefined = result && !isApiErrorMessage
     ? 'end_turn' : event?.message?.stop_reason ?? undefined;

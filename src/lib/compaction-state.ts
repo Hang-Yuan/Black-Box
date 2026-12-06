@@ -15,8 +15,22 @@ export function isCompactionActive(state: CompactionState | undefined): boolean 
   return state?.phase === 'compacting' || state?.phase === 'resuming';
 }
 
+/** CLI 2.1.330 reports a failed local /compact as a successful SDK result.
+ * Require the native command identity, so quoted error text in an answer does
+ * not become a failure. Preserve the original output and ownership metadata. */
+export function nativeCompactFailure(event: any): string | undefined {
+  return event?.type === 'result' && event.local_command === 'compact'
+    && typeof event.result === 'string' && /^Error during compaction:/i.test(event.result.trim())
+    ? event.result : undefined;
+}
+
+export function normalizeCompactResult(event: any) {
+  const failure = nativeCompactFailure(event);
+  return failure ? { ...event, is_error: true, subtype: 'error_during_compaction', compact_error: failure } : event;
+}
+
 export function isCompactionEvent(event: any): boolean {
-  return event.type === 'system' && (
+  return Boolean(nativeCompactFailure(event)) || event.type === 'system' && (
     event.subtype === 'compact_boundary'
     || (event.subtype === 'status' && (
       event.status === 'compacting' || event.compact_result === 'success' || event.compact_result === 'failed'
@@ -43,7 +57,7 @@ export function projectCompactionEvent(current: CompactionState | undefined, eve
     return { state, progress: !continuing || grew, failed: false };
   }
   const boundary = event.type === 'system' && event.subtype === 'compact_boundary';
-  const result = isStatus ? event.compact_result : undefined;
+  const result = nativeCompactFailure(event) ? 'failed' : isStatus ? event.compact_result : undefined;
   if (boundary || result === 'success' || result === 'failed') {
     const outcome = result === 'failed' ? 'failed' : 'success';
     // Old CLIs can emit only boundaries; a later boundary is a new cycle even

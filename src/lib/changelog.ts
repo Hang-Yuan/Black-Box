@@ -19,6 +19,15 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.113', date: '2026-12-06',
+    highlights: {
+      zh: ['修复 Compact 摘要请求触发 reasoning_extraction 拒绝的问题，保留原会话续接',
+        '准确显示压缩失败，保留待发送问题与上下文用量，清理错误详情中的多余标签'],
+      en: ['Use factual continuation summaries for native Compact while preserving the original conversation',
+        'Recognize failed compaction receipts, retain pending input and context occupancy, and show clean error details'],
+    },
+  },
+  {
     version: '0.14.112', date: '2026-12-06',
     highlights: {
       zh: ['Codex 更新后自动核验兼容性，恢复已配置的消息引导连接',

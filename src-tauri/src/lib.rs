@@ -3762,6 +3762,13 @@ fn apply_model_context_policy(
         compaction_hook::BUDGET_ENV.to_string(),
         compaction_hook::summary_budget(window).to_string(),
     );
+    // Use a work-state summary for both /compact and automatic compaction.
+    // The old native default explicitly requests an <analysis> output block,
+    // which newer models can refuse as reasoning_extraction.
+    env.insert(
+        compaction_hook::PROMPT_ENV.to_string(),
+        compaction_hook::summary_prompt(window),
+    );
     if let (Some(model), Some(window)) = (model, window) {
         for key in [
             "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
@@ -3988,6 +3995,8 @@ mod native_hook_merge_tests {
         );
         assert_eq!(env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "16");
         assert_eq!(env[compaction_hook::BUDGET_ENV], "1000");
+        assert!(env[compaction_hook::PROMPT_ENV].contains("1000 tokens"));
+        assert!(!env[compaction_hook::PROMPT_ENV].contains("<analysis>"));
         apply_model_context_policy(Some("claude-sonnet-5-5"), None, &mut env, &mut remove);
         assert_eq!(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "1000000");
         assert!(!env.contains_key("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"));
@@ -3995,6 +4004,7 @@ mod native_hook_merge_tests {
             .iter()
             .any(|key| key == "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"));
         assert_eq!(env[compaction_hook::BUDGET_ENV], "6000");
+        assert!(env[compaction_hook::PROMPT_ENV].contains("6000 tokens"));
         assert_eq!(remove.len(), 3);
     }
 

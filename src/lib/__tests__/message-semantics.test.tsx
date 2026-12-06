@@ -9,6 +9,7 @@ import { useChatStore, type ChatMessage } from '../../stores/chatStore';
 import { ProcessUpdateGroup } from '../../components/chat/ProcessUpdateGroup';
 import { DiagnosticMessage } from '../../components/chat/DiagnosticMessage';
 import { MessageBubble } from '../../components/chat/MessageBubble';
+import { formatErrorForUser } from '../../hooks/useStreamProcessor';
 
 const notification = (id: string, event = 'PROGRESS files=12') => ({
   type: 'user', uuid: `input-${id}`, promptId: `prompt-${id}`,
@@ -90,6 +91,23 @@ describe('native response provenance', () => {
 });
 
 describe('diagnostics and process presentation', () => {
+  it('shows compact refusal details once as plain text with a specific explanation', () => {
+    const raw = 'Error during compaction: safeguards flagged this message. Details: `[reasoning_extraction]`\nMessage ID: msg_fixture';
+    const html = renderToStaticMarkup(<DiagnosticMessage message={bubble('refusal', formatErrorForUser(raw), { isApiErrorMessage: true })} />);
+    expect(html).toMatch(/上下文压缩未完成|Context compaction did not complete/);
+    expect(html).toMatch(/模型安全检查|model safety check/);
+    expect(html).toMatch(/会话记录仍保留|Conversation records are retained/);
+    expect(html).toContain('Message ID: msg_fixture');
+    expect(html).not.toContain('&lt;summary&gt;');
+    expect(html.match(/<details/g)).toHaveLength(1);
+    expect(html).toContain('role="alert"');
+  });
+
+  it('does not promote a failed local compact receipt to an answer even when the SDK marks it successful', () => {
+    expect(assistantMessageSemantics({ type: 'result', subtype: 'success', is_error: false,
+      local_command: 'compact', result: 'Error during compaction: refusal' }))
+      .toMatchObject({ isApiErrorMessage: true, isFinalResponse: false, presentation: 'diagnostic' });
+  });
   it('keeps synthetic errors visible as diagnostics, outside process groups and final receipts', () => {
     const loaded = parseSessionMessages([human,
       assistant('p1', 'Internal process one', 'tool_use'), assistant('p2', 'Internal process two', 'tool_use'),
