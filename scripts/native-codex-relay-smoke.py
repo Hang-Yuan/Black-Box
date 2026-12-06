@@ -86,10 +86,10 @@ class StdioClient:
  def call(self,m,p):
   self.i+=1;self.write({'id':self.i,'method':m,'params':p})
   while True:
-   # An unoptimized Rust build hashes the complete signed CLI before spawning
-   # it. Sampling confirmed that this can exceed 15 s; release RPCs keep the
-   # original 15 s bound and all later requests use that same bound.
-   startup=45 if m=='initialize' and relay_binary==repo/'src-tauri/target/debug/blackbox' else 15
+   # Debug relay hashing can exceed 15 s. Codex 26.1201 can also take 19 s
+   # attaching the first fixture thread listener after a cold start. These
+   # bounds cover fixture preparation only; delivery RPCs retain their bounds.
+   startup=45 if m=='initialize' and relay_binary==repo/'src-tauri/target/debug/blackbox' else 60 if m=='thread/start' else 15
    try:v=self.queue.get(timeout=startup)
    except queue_module.Empty:
     diagnostic={'method':m,'relayPid':self.p.pid,'relayExitCode':self.p.poll(),'receivedFrames':self.frames}
