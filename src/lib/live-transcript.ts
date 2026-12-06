@@ -1,5 +1,6 @@
 import type { ChatMessage } from '../stores/chatStore';
 import { sameAssistantTextRecord } from './message-semantics';
+import { splitPeerMessageContent } from './peer-message-content';
 
 export function liveTranscriptRevisionKey(revision: {
   bytes: number;
@@ -45,6 +46,25 @@ export function findTranscriptMessageMatch(
   if (assistant) return assistant;
   if (durableMessage.role !== 'user' || durableMessage.type !== 'text') return undefined;
 
+  // A peer send already has a durable receipt before Claude assigns its input
+  // UUID. Busy turns can persist it much later, after an echo cleared the local
+  // pending flag. Bind that one local projection by receipt, source and body;
+  // never collapse a second native record or an ordinary repeated user input.
+  const parts = splitPeerMessageContent(durableMessage.content);
+  const peer = parts.length === 1 && parts[0].kind === 'peer' ? parts[0] : undefined;
+  if (peer) {
+    const local = currentMessages.find((message) => {
+      if (claimedMessageIds.has(message.id) || message.id !== 'peer_' + peer.receiptId
+        || message.role !== 'user' || message.type !== 'text'
+        || (message.transcriptUuid && message.transcriptUuid !== durableMessage.id)) return false;
+      const original = splitPeerMessageContent(message.content);
+      return original.length === 1 && original[0].kind === 'peer'
+        && original[0].receiptId === peer.receiptId && original[0].sourceId === peer.sourceId
+        && original[0].content === peer.content;
+    });
+    if (local) return local;
+  }
+
   const checkpointMatch = currentMessages.find((message) => (
     !claimedMessageIds.has(message.id)
     && (
@@ -65,6 +85,7 @@ export function findTranscriptMessageMatch(
     !claimedMessageIds.has(message.id)
     && message.role === 'user'
     && message.type === 'text'
+    && (!message.transcriptUuid || message.transcriptUuid === durableMessage.id)
     && (message.awaitingPersistence === true || message.id.startsWith('msg_'))
     && message.content === durableMessage.content
     && Math.abs((message.timestamp || 0) - (durableMessage.timestamp || 0)) <= 30_000

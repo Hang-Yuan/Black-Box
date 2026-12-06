@@ -98,7 +98,12 @@ fn agent(paths: &Paths) -> String {
 
 /// Preserve each replaced configuration before an atomic update. Do not delete
 /// a user's profile or launcher when disconnecting.
-fn write_changed(path: &Path, bytes: &[u8], mode: u32, runtime: &Path) -> Result<bool, String> {
+pub(crate) fn write_changed(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    runtime: &Path,
+) -> Result<bool, String> {
     if let Ok(old) = std::fs::read(path) {
         let m = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o022 != 0 {
@@ -267,6 +272,8 @@ async fn maintain_inner() -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     }
+    read_profile(&paths)?;
+    crate::codex_compat::refresh_profile(&paths.profile).await?;
     let value = read_profile(&paths)?;
     let cli = PathBuf::from(value["cli"].as_str().ok_or("Missing Codex CLI identity")?);
     crate::codex_queue::verify_signature(&cli, None).await?;
@@ -327,7 +334,21 @@ pub(crate) fn status() -> Value {
         .get_or_init(|| Mutex::new(None))
         .lock()
         .ok()
-        .and_then(|e| e.clone());
+        .and_then(|e| e.clone())
+        .or_else(|| {
+            if direct {
+                return None;
+            }
+            let profile = profile.as_ref()?;
+            let cli = profile["cli"].as_str()?;
+            match crate::codex_compat::cli_digest(Path::new(cli)) {
+                Ok(digest) if profile["cliSha256"].as_str() == Some(&digest) => None,
+                Ok(_) => Some(
+                    "Codex was updated; automatic compatibility validation is pending".to_owned(),
+                ),
+                Err(_) => Some("The configured Codex CLI is unavailable".to_owned()),
+            }
+        });
     let persistent = paths.agent.is_file()
         && paths.wrapper.is_file()
         && profile.is_some()

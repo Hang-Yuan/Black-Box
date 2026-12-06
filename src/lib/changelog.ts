@@ -19,6 +19,15 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.112', date: '2026-12-06',
+    highlights: {
+      zh: ['Codex 更新后自动核验兼容性，恢复已配置的消息引导连接',
+        '修复运行中来信落盘后显示两张相同卡片的问题'],
+      en: ['Automatically validate Codex updates and restore configured steering connections',
+        'Keep one message card when an incoming steer is persisted after its live preview'],
+    },
+  },
+  {
     version: '0.14.111', date: '2026-12-04',
     highlights: {
       zh: ['修复旧对话看过后蓝色未读标记无法消除的问题',

@@ -5,6 +5,8 @@ mod auxiliary_model_hook;
 mod cli_resumable_update;
 mod client_runtime;
 mod codex_bridge;
+#[cfg(target_os = "macos")]
+mod codex_compat;
 mod codex_creation;
 #[cfg(unix)]
 mod codex_control;

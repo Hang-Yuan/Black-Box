@@ -69,7 +69,8 @@ impl RelayImage {
 }
 
 fn same_relay_image(actual: &Path, installed: &Path, identity: Option<&RelayImage>) -> bool {
-    actual == installed || identity.is_some_and(|expected| RelayImage::read(actual).as_ref() == Some(expected))
+    actual == installed
+        || identity.is_some_and(|expected| RelayImage::read(actual).as_ref() == Some(expected))
 }
 
 fn private_file(path: &Path) -> Result<(), String> {
@@ -421,10 +422,12 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         Sha256::digest(std::fs::read(&profile.cli).map_err(|e| e.to_string())?)
     );
     if digest != profile.cli_sha256 {
-        eprintln!(
-            "Codex was updated; direct delivery needs revalidation. Starting the unmodified CLI."
-        );
-        return passthrough();
+        if let Err(error) = crate::codex_compat::refresh_profile(&path).await {
+            eprintln!(
+                "Codex update compatibility check failed: {error}. Starting the unmodified CLI."
+            );
+            return passthrough();
+        }
     }
     let control = root.join("app-server-control");
     private_dir(&control)?;

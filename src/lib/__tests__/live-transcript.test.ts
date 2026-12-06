@@ -3,6 +3,7 @@ import type { ChatMessage } from '../../stores/chatStore';
 import { useChatStore } from '../../stores/chatStore';
 import { useSessionStore } from '../../stores/sessionStore';
 import { bridge } from '../tauri-bridge';
+import { peerMessageText } from '../peer-message-content';
 import { reconcileDurableSessionTranscript } from '../live-transcript-sync';
 import {
   findTranscriptMessageMatch,
@@ -115,6 +116,53 @@ describe('live transcript projection', () => {
     ], message({
       id: 'durable-2', role: 'user', content: '继续', timestamp: 20_100,
     }), claimed)).toBe(second);
+  });
+
+  it.each([false, true])('binds a delayed peer attachment once after persistence=%s', async (awaitingPersistence) => {
+    const sessionId = 'peer-attachment-replay';
+    const receiptId = '3227d853-87b5-4689-90ee-596ed59831ae';
+    const text = peerMessageText({
+      id: receiptId, sourceId: 'codex:01a24540-faf9-7851-b0d5-511c2f4f295a',
+      targetId: sessionId, text: 'The scoped result is ready.', status: 'delivered',
+      createdAt: 10_000, deliveryMode: 'steer',
+    });
+    useSessionStore.setState({ sessions: [{ id: sessionId, path: '/tmp/peer.jsonl',
+      project: '/workspace', projectDir: '-workspace', modifiedAt: 1, preview: 'Peer', cliResumeId: sessionId }] });
+    const chat = useChatStore.getState();
+    chat.ensureTab(sessionId);
+    chat.addMessage(sessionId, message({ id: 'peer_' + receiptId, role: 'user', content: text,
+      timestamp: 10_000, awaitingPersistence, checkpointUuid: 'echo-source-uuid', isSteer: true, steerState: 'sent' }));
+    vi.spyOn(bridge, 'getSessionFileRevision').mockResolvedValue({ bytes: 200, modifiedMs: 300 });
+    vi.spyOn(bridge, 'loadSession').mockResolvedValue([{ type: 'attachment', uuid: 'native-attachment',
+      timestamp: 150_000, attachment: { type: 'queued_command', commandMode: 'prompt', prompt: text, timestamp: 150_000 } }]);
+    await reconcileDurableSessionTranscript(sessionId);
+    await reconcileDurableSessionTranscript(sessionId);
+    expect(chat.getTab(sessionId)?.messages).toHaveLength(1);
+    expect(chat.getTab(sessionId)?.messages[0]).toMatchObject({ id: 'peer_' + receiptId,
+      transcriptUuid: 'native-attachment', awaitingPersistence: false, isSteer: true });
+  });
+
+  it('preserves distinct receipts, changed bodies, mixed input and duplicate native records', () => {
+    const receipt = { id: '3227d853-87b5-4689-90ee-596ed59831ae',
+      sourceId: 'codex:01a24540-faf9-7851-b0d5-511c2f4f295a', targetId: 'session',
+      text: 'Same result.', status: 'delivered' as const, createdAt: 10_000,
+      deliveryMode: 'steer' as const };
+    const text = peerMessageText(receipt);
+    const local = message({ id: 'peer_' + receipt.id, role: 'user', content: text,
+      awaitingPersistence: true, timestamp: 10_000 });
+    for (const content of [
+      peerMessageText({ ...receipt, id: '4227d853-87b5-4689-90ee-596ed59831ae' }),
+      peerMessageText({ ...receipt, sourceId: 'codex:11a24540-faf9-7851-b0d5-511c2f4f295a' }),
+      peerMessageText({ ...receipt, text: 'Different result.' }),
+      text + '\nHuman input after the peer message.',
+    ]) {
+      expect(findTranscriptMessageMatch([local], message({ id: 'durable', role: 'user',
+        content, timestamp: 11_000 }))).toBeUndefined();
+    }
+    const durable = message({ id: 'native-1', role: 'user', content: text, timestamp: 11_000 });
+    expect(findTranscriptMessageMatch([local], durable, new Set([local.id]))).toBeUndefined();
+    expect(findTranscriptMessageMatch([{ ...local, transcriptUuid: 'native-1' }],
+      { ...durable, id: 'native-2' })).toBeUndefined();
   });
 
   it('matches when an optimistic steer persists as the next ordinary prompt', () => {
