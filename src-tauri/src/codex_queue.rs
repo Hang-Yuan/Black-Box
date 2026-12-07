@@ -130,7 +130,7 @@ impl Desktop {
         Ok(())
     }
 
-    /// Require the relay's live Desktop -> relay -> executor ownership chain.
+    /// Require the native Desktop -> executor -> forwarding-child ownership chain.
     /// A socket or an environment flag alone cannot establish that ownership.
     pub(crate) async fn uses_shared_control(&self, root: &Path) -> Result<bool, String> {
         self.ensure_running()?;
@@ -148,13 +148,9 @@ impl Desktop {
         if !crate::codex_relay::owns_executor(root, *pid, &self.cli, cred.pid()) {
             return Err("Codex executor does not belong to the running desktop relay".into());
         }
-        let executable = cred.pid().and_then(process_executable)
-            .ok_or("Cannot identify Codex shared executor")?;
-        if executable.canonicalize().map_err(|_| "Cannot resolve Codex shared executor")?
-            != self.cli.canonicalize().map_err(|_| "Cannot resolve Codex desktop CLI")? {
-            return Err("Codex shared executor does not match the running desktop CLI".into());
-        }
-        verify_signature(&executable, None).await
+        // owns_executor binds the peer to our exact forwarding child and validates
+        // its signed executor and live native desktop parent chain.
+        verify_signature(&self.cli, None).await
     }
 }
 

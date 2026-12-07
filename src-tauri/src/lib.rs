@@ -14,6 +14,8 @@ mod codex_queue;
 #[cfg(target_os = "macos")]
 mod codex_relay;
 #[cfg(target_os = "macos")]
+mod codex_relay_transport;
+#[cfg(target_os = "macos")]
 mod codex_reconnect;
 #[cfg(target_os = "macos")]
 pub fn maintain_codex_relay() -> Result<serde_json::Value, String> {
@@ -30,6 +32,14 @@ pub fn codex_connection_status() -> serde_json::Value {
         Err(error) => status["deliveryPolicyError"] = serde_json::json!(error),
     }
     status
+}
+#[cfg(target_os = "macos")]
+pub fn run_codex_desktop_relay_io(args: &[String]) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2).enable_all().build().map_err(|e| e.to_string())?;
+    let result = runtime.block_on(codex_relay::run_io(args));
+    runtime.shutdown_background();
+    result
 }
 #[cfg(target_os = "macos")]
 pub fn run_codex_desktop_relay(args: &[String]) -> Result<(), String> {

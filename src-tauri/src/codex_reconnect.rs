@@ -319,10 +319,7 @@ pub(crate) fn status() -> Value {
             .as_ref()
             .and_then(|p| p["cli"].as_str())
             .is_some_and(|cli| {
-                paths
-                    .root
-                    .join("app-server-control/app-server-control.sock")
-                    .exists()
+                crate::codex_relay::control_path(&paths.root).exists()
                     && crate::codex_relay::owns_executor(
                         &paths.root,
                         desktops[0].0,

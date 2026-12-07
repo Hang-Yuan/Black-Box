@@ -22,6 +22,14 @@ fn main() {
         return;
     }
     #[cfg(target_os = "macos")]
+    if arguments.first().is_some_and(|a| a == "--codex-desktop-relay-io") {
+        if let Err(error) = blackbox_lib::run_codex_desktop_relay_io(&arguments[1..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "macos")]
     if arguments.first().is_some_and(|a| a == "--codex-desktop-relay") {
         if let Err(error) = blackbox_lib::run_codex_desktop_relay(&arguments[1..]) {
             eprintln!("{error}");

@@ -32,7 +32,11 @@ impl Control {
         if !desktop.uses_shared_control(root).await? {
             return Ok(None);
         }
-        let path = check_socket(&root.join("app-server-control/app-server-control.sock"))?;
+        #[cfg(target_os = "macos")]
+        let published = crate::codex_relay::control_path(root);
+        #[cfg(not(target_os = "macos"))]
+        let published = root.join("app-server-control/app-server-control.sock");
+        let path = check_socket(&published)?;
         let stream = tokio::time::timeout(Duration::from_secs(3), UnixStream::connect(&path))
             .await
             .map_err(|_| "Codex shared executor connection timed out")?

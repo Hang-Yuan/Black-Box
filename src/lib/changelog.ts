@@ -19,6 +19,15 @@ export interface ChangelogEntry {
  */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.14.114', date: '2026-12-07',
+    highlights: {
+      zh: ['修复 Codex 来信引导与原生工具连接的冲突，保留原厂运行方式',
+        '连续来信进入当前回合，重启后自动恢复连接，同一回执只投递一次'],
+      en: ['Preserve native Codex execution and app tools while receiving same-turn messages',
+        'Reconnect after restarts and deliver consecutive incoming messages once per receipt'],
+    },
+  },
+  {
     version: '0.14.113', date: '2026-12-06',
     highlights: {
       zh: ['修复 Compact 摘要请求触发 reasoning_extraction 拒绝的问题，保留原会话续接',

@@ -50,13 +50,13 @@ buf=ctypes.create_string_buffer(4096)
 ctypes.CDLL('/usr/lib/libproc.dylib').proc_pidpath(os.getpid(),buf,4096)
 parent_exe=buf.value.decode()
 env={k:v for k,v in os.environ.items() if k in ('PATH','TMPDIR','RUSTUP_HOME') or k.startswith('BLACKBOX_')}
-env.update(HOME=str(profile),CFFIXED_USER_HOME=str(profile),CODEX_HOME=str(root),CODEX_INTERNAL_ORIGINATOR_OVERRIDE='Codex Desktop',BLACKBOX_RELAY_TEST_DESKTOP_PID=str(os.getpid()),CODEX_APP_TOOLS_PIPE_PATH=str(root/'fixture-app-tools.sock'))
+env.update(HOME=str(profile),CFFIXED_USER_HOME=str(profile),CODEX_HOME=str(root),CODEX_INTERNAL_ORIGINATOR_OVERRIDE='Codex Desktop',BLACKBOX_RELAY_TEST_DESKTOP_PID=str(os.getpid()),CODEX_MCP_PARENT_PID=str(os.getpid()),CODEX_APP_TOOLS_PIPE_PATH=str(root/'fixture-app-tools.sock'))
 import hashlib
 runtime=root/'relay';runtime.mkdir(mode=0o700)
 manifest=runtime/'profile.json'
 manifest.write_text(json.dumps({'version':1,'cli':cli,'cliSha256':hashlib.sha256(pathlib.Path(cli).read_bytes()).hexdigest(),'desktopExecutable':parent_exe,'codexHome':str(root),'additionalArgs':['--plugin-mcp-launch-cwd','unified-computer-use@openai-bundled','cua_repl',str(profile),'--mcp-launch-cwd','node_repl',str(pathlib.Path(cli).parents[4]/'cua_node/bin/node_repl'),str(profile),'--mcp-launch-cwd','artifact_session',str(pathlib.Path(cli).parents[4]/'cua_node/bin/node_repl'),str(profile)],'additionalEnv':{}}))
 manifest.chmod(0o600)
-sock=root/'app-server-control/app-server-control.sock'
+sock=root/'app-server-control/blackbox-control.sock'
 (root/'rpc.sock').symlink_to(sock)
 log=(root/'daemon.log').open('wb')
 relay_binary=pathlib.Path(os.environ.get('BLACKBOX_RELAY_BINARY', str(repo/'src-tauri/target/debug/blackbox')))
@@ -66,7 +66,7 @@ daemon=start_relay()
 def diagnose_processes(label):
  owner_file=root/'app-server-control/blackbox-relay.json'
  owned=json.loads(owner_file.read_text()) if owner_file.exists() else {}
- for role,pid in [('relay',daemon.pid),('executor',owned.get('executorPid'))]:
+ for role,pid in [('relay',owned.get('relayPid')),('executor',daemon.pid)]:
   if pid:
    subprocess.run(['/usr/bin/sample',str(pid),'1','1','-file',str(root/(label+'-'+role+'.sample'))],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
 class StdioClient:
@@ -115,13 +115,19 @@ try:
  published=published_dir/'app-server-control.sock';published.symlink_to(sock.resolve())
  report['validatedSocketIsSymlink']=published.is_symlink()
  ownership=json.loads((root/'app-server-control/blackbox-relay.json').read_text())
- assert ownership['desktopPid']==os.getpid() and ownership['relayPid']==daemon.pid
+ assert ownership['version']==3 and ownership['desktopPid']==os.getpid() and ownership['executorPid']==daemon.pid
  executor=ownership['executorPid']
- assert int(subprocess.check_output(['ps','-p',str(executor),'-o','ppid=']))==daemon.pid
+ assert int(subprocess.check_output(['ps','-p',str(executor),'-o','ppid=']))==os.getpid()
+ assert int(subprocess.check_output(['ps','-p',str(ownership['relayPid']),'-o','ppid=']))==executor
  runtime_state=subprocess.check_output(['ps','eww','-p',str(executor),'-o','command='],text=True)
- for expected in ['features.code_mode_host=true','plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled=true','--analytics-default-enabled','--mcp-launch-cwd node_repl','--mcp-launch-cwd artifact_session','--plugin-mcp-launch-cwd unified-computer-use@openai-bundled cua_repl','CODEX_APP_TOOLS_PIPE_PATH='+str(root/'fixture-app-tools.sock')]:
+ for expected in ['features.code_mode_host=true','plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled=true','--analytics-default-enabled','--mcp-launch-cwd node_repl','--mcp-launch-cwd artifact_session','--plugin-mcp-launch-cwd unified-computer-use@openai-bundled cua_repl','CODEX_APP_TOOLS_PIPE_PATH='+str(root/'fixture-app-tools.sock'),'CODEX_MCP_PARENT_PID='+str(os.getpid())]:
   assert expected in runtime_state, expected
  report['desktopOwnsExecutor']=True
+ report['nativeParentPreserved']=True
+ report['originalLauncherPidBecameSignedCli']=True
+ report['nativeMcpParentPidPreserved']=True
+ assert '--listen' not in runtime_state, 'Native MCP bindings require the unchanged stdio transport'
+ report['nativeStdioTransportPreserved']=True
  report['modes']=[]
  report['normalShutdownSeconds']=[]
  for cycle, history_mode in enumerate(['paginated','legacy','paginated','legacy']):
@@ -137,8 +143,9 @@ try:
    report['normalShutdownSeconds'].append(time.monotonic()-shutdown_started)
    daemon=start_relay();owner=StdioClient(daemon)
    restarted=json.loads((root/'app-server-control/blackbox-relay.json').read_text())
-   assert restarted['desktopPid']==os.getpid() and restarted['relayPid']==daemon.pid
-   assert int(subprocess.check_output(['ps','-p',str(restarted['executorPid']),'-o','ppid=']))==daemon.pid
+   assert restarted['version']==3 and restarted['desktopPid']==os.getpid() and restarted['executorPid']==daemon.pid
+   assert int(subprocess.check_output(['ps','-p',str(restarted['executorPid']),'-o','ppid=']))==os.getpid()
+   assert int(subprocess.check_output(['ps','-p',str(restarted['relayPid']),'-o','ppid=']))==daemon.pid
    assert native_counts()==[1,1,1,1], 'Restart replayed an accepted message'
    assert owner.call('thread/queue/list',{'threadId':target,'limit':10})['data']==[]
    subprocess.run(recovery,cwd=repo,env=test_env,check=True)

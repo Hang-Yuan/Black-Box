@@ -1,10 +1,11 @@
-//! Desktop-owned transport adapter. The desktop supplies its normal CLI arguments
-//! and environment; the same signed CLI serves both the desktop and the bridge.
+//! Desktop-owned transport adapter. The launcher execs the signed CLI in place,
+//! preserving its native parent and MCP binding. A child only forwards stdio.
 //! No business input, configuration RPC, or approval is synthesized here.
+#[cfg(test)]
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,10 +13,8 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio_tungstenite::{
-    tungstenite::{protocol::WebSocketConfig, Message},
-    WebSocketStream,
-};
+#[cfg(test)]
+use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
 const LIMIT: usize = 256 * 1024 * 1024;
 
@@ -147,7 +146,7 @@ fn desktop_server_args(args: &[String]) -> bool {
 }
 
 fn add_runtime_options(
-    command: &mut tokio::process::Command,
+    command: &mut std::process::Command,
     profile: &Profile,
     upstream: &[String],
 ) -> Result<(), String> {
@@ -268,20 +267,32 @@ pub(crate) fn owns_executor(
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    owner.version == 1
+    owner.version == 3
         && owner.desktop_pid == desktop_pid
         && owner.codex_home == root
         && owner.cli == cli
         && owner.relay_executable == exe
-        && peer_pid.is_none_or(|pid| pid == owner.executor_pid)
+        && peer_pid.is_none_or(|pid| pid == owner.relay_pid)
         && crate::codex_queue::process_executable(owner.relay_pid)
             .is_some_and(|actual| same_relay_image(&actual, &exe, owner.relay_image.as_ref()))
         && crate::codex_queue::process_executable(owner.executor_pid).as_deref() == Some(cli)
-        && parent(owner.executor_pid) == Some(owner.relay_pid)
-        && ancestor(owner.relay_pid, desktop_pid)
+        && parent(owner.relay_pid) == Some(owner.executor_pid)
+        && ancestor(owner.executor_pid, desktop_pid)
 }
 
-async fn read_line<R: AsyncBufRead + Unpin>(
+pub(crate) fn control_path(root: &Path) -> PathBuf {
+    let modern = std::fs::read(root.join("app-server-control/blackbox-relay.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Owner>(&bytes).ok())
+        .is_some_and(|owner| owner.version == 3);
+    root.join(if modern {
+        "app-server-control/blackbox-control.sock"
+    } else {
+        "app-server-control/app-server-control.sock"
+    })
+}
+
+pub(super) async fn read_line<R: AsyncBufRead + Unpin>(
     input: &mut R,
     line: &mut Vec<u8>,
 ) -> Result<bool, String> {
@@ -306,6 +317,7 @@ async fn read_line<R: AsyncBufRead + Unpin>(
     }
 }
 
+#[cfg(test)]
 async fn relay<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     mut input: R,
     mut output: W,
@@ -336,17 +348,6 @@ async fn relay<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
             }
         }
     }
-}
-
-async fn open_socket(path: &Path) -> Result<WebSocketStream<UnixStream>, String> {
-    let stream = UnixStream::connect(path).await.map_err(|e| e.to_string())?;
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(LIMIT))
-        .max_frame_size(Some(LIMIT));
-    tokio_tungstenite::client_async_with_config("ws://localhost/rpc", stream, Some(config))
-        .await
-        .map(|(s, _)| s)
-        .map_err(|e| e.to_string())
 }
 
 #[cfg(target_os = "macos")]
@@ -431,81 +432,227 @@ pub async fn run(args: &[String]) -> Result<(), String> {
     }
     let control = root.join("app-server-control");
     private_dir(&control)?;
-    let lock_path = control.join("blackbox-relay.lock");
+    let socket_path = control.join("app-server-control.sock");
+    if UnixStream::connect(&socket_path).await.is_ok() {
+        return Err("Another executor already owns the Codex control socket".into());
+    }
+    // Keep the native binding unchanged. A mismatch here means this launcher
+    // cannot preserve the desktop's ownership; never invent a replacement PID.
+    if let Ok(bound) = std::env::var("CODEX_MCP_PARENT_PID") {
+        if bound.parse::<i32>().ok() != parent(std::process::id() as i32) {
+            return Err("Codex native MCP parent differs from the launcher's parent".into());
+        }
+    }
+    // Two inherited descriptors carry the CLI's original stdio protocol. The
+    // native server remains in stdio mode, which is required for MCP bindings.
+    let (executor_io, helper_io) =
+        std::os::unix::net::UnixStream::pair().map_err(|e| e.to_string())?;
+    let mut command = std::process::Command::new(&profile.cli);
+    command.args(upstream);
+    add_runtime_options(&mut command, &profile, upstream)?;
+    command
+        .env_remove("CODEX_CLI_PATH")
+        .env("CODEX_APP_RUNTIME_CLI_PATH", &profile.cli)
+        .stdin(Stdio::from(OwnedFd::from(
+            executor_io.try_clone().map_err(|e| e.to_string())?,
+        )))
+        .stdout(Stdio::from(OwnedFd::from(executor_io)))
+        .stderr(Stdio::inherit());
+    let executor_pid = std::process::id() as i32;
+    let helper_fd = helper_io.as_raw_fd();
+    let mut helper_command =
+        std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    helper_command
+        .arg("--codex-desktop-relay-io")
+        .arg(&path)
+        .arg(desktop_pid.to_string())
+        .arg(executor_pid.to_string())
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    // Only async-signal-safe fd operations run between spawn and exec. fd 3 is
+    // this child-only transport; no private Codex sockets or tokens are opened.
+    unsafe {
+        helper_command.pre_exec(move || {
+            if libc::dup2(helper_fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut helper = helper_command.spawn().map_err(|e| e.to_string())?;
+    drop(helper_io);
+    // The helper publishes only after taking the exclusive lifetime lock. Wait
+    // for its exact PID before exec, including when a previous owner is draining.
+    let owner_path = control.join("blackbox-relay.json");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let ready = loop {
+        if helper.try_wait().map_err(|e| e.to_string())?.is_some() {
+            break Err("Codex forwarding child exited before startup".to_owned());
+        }
+        if private_file(&owner_path).is_ok() {
+            if let Ok(bytes) = std::fs::read(&owner_path) {
+                if serde_json::from_slice::<Owner>(&bytes).is_ok_and(|o| {
+                    o.version == 3
+                        && o.executor_pid == executor_pid
+                        && o.relay_pid == helper.id() as i32
+                        && o.desktop_pid == desktop_pid
+                }) {
+                    break Ok(());
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break Err("Codex forwarding child startup timed out".to_owned());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    if let Err(error) = ready {
+        let _ = helper.kill();
+        let _ = helper.wait();
+        return Err(error);
+    }
+    // exec keeps the PID and native parent supplied by Codex. The original
+    // signed executable performs all MCP identity checks itself.
+    let error = command.exec();
+    let _ = helper.kill();
+    let _ = helper.wait();
+    Err(format!("Cannot start the native Codex executor: {error}"))
+}
+
+#[cfg(target_os = "macos")]
+pub async fn run_io(args: &[String]) -> Result<(), String> {
+    if args.len() != 3 {
+        return Err("Invalid Codex forwarding arguments".into());
+    }
+    let mut socket_type: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&socket_type) as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            3,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut socket_type as *mut libc::c_int).cast(),
+            &mut size,
+        )
+    } != 0
+        || socket_type != libc::SOCK_STREAM
+    {
+        return Err("Missing inherited Codex stdio transport".into());
+    }
+    let executor_io = unsafe { std::os::unix::net::UnixStream::from_raw_fd(3) };
+    executor_io
+        .peer_addr()
+        .map_err(|_| "Missing inherited Codex stdio transport")?;
+    executor_io
+        .set_nonblocking(true)
+        .map_err(|e| e.to_string())?;
+    let executor_io = UnixStream::from_std(executor_io).map_err(|e| e.to_string())?;
+    let path = PathBuf::from(&args[0]);
+    private_file(&path)?;
+    private_dir(path.parent().ok_or("Missing Codex relay directory")?)?;
+    let profile: Profile =
+        serde_json::from_slice(&std::fs::read(&path).map_err(|e| e.to_string())?)
+            .map_err(|_| "Invalid Codex relay profile")?;
+    let desktop_pid = args[1].parse::<i32>().map_err(|_| "Invalid desktop PID")?;
+    let executor_pid = args[2].parse::<i32>().map_err(|_| "Invalid executor PID")?;
+    let relay_pid = std::process::id() as i32;
+    let relay_executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    if profile.version != 1
+        || !profile.codex_home.is_absolute()
+        || parent(relay_pid) != Some(executor_pid)
+        || !ancestor(executor_pid, desktop_pid)
+        || crate::codex_queue::process_executable(desktop_pid).as_deref()
+            != Some(&profile.desktop_executable)
+        || crate::codex_queue::process_executable(executor_pid).as_deref()
+            != Some(&relay_executable)
+    {
+        return Err("Codex forwarding child does not belong to the desktop launcher".into());
+    }
+    let control = profile.codex_home.join("app-server-control");
+    private_dir(&control)?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&lock_path)
+        .open(control.join("blackbox-relay.lock"))
         .map_err(|e| e.to_string())?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("The previous Codex desktop executor is still shutting down; no second executor was started".into());
+        return Err(
+            "The previous Codex executor is still draining; no second executor was started".into(),
+        );
     }
-    let socket_path = control.join("app-server-control.sock");
-    if UnixStream::connect(&socket_path).await.is_ok() {
-        return Err("Another executor already owns the Codex control socket".into());
+    let owner = Owner {
+        version: 3,
+        desktop_pid,
+        relay_pid,
+        executor_pid,
+        relay_image: RelayImage::read(&relay_executable),
+        relay_executable,
+        cli: profile.cli.clone(),
+        codex_home: profile.codex_home.clone(),
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(control.join("blackbox-relay.json"))
+        .map_err(|e| e.to_string())?;
+    std::io::Write::write_all(
+        &mut file,
+        &serde_json::to_vec(&owner).map_err(|e| e.to_string())?,
+    )
+    .and_then(|_| file.sync_all())
+    .map_err(|e| e.to_string())?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while crate::codex_queue::process_executable(executor_pid).as_deref() != Some(&profile.cli) {
+        if parent(relay_pid) != Some(executor_pid) {
+            return Err("Codex executor exited before connecting".into());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("Native Codex executor startup timed out".into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let mut command = tokio::process::Command::new(&profile.cli);
-    command.args(upstream);
-    add_runtime_options(&mut command, &profile, upstream)?;
-    command
-        .args(["--listen", &format!("unix://{}", socket_path.display())])
-        .env_remove("CODEX_CLI_PATH")
-        .env("CODEX_APP_RUNTIME_CLI_PATH", &profile.cli)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
+    let listener =
+        crate::codex_relay_transport::listen(&control.join("blackbox-control.sock")).await?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let child_pid = child.id().ok_or("Missing Codex executor PID")? as i32;
-    let connect = async {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if child.try_wait().map_err(|e| e.to_string())?.is_some() {
-                return Err("Codex executor exited before connecting".to_string());
-            }
-            if let Ok(Ok(s)) =
-                tokio::time::timeout(Duration::from_secs(2), open_socket(&socket_path)).await
-            {
-                return Ok(s);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err("Codex executor startup timed out".into());
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-    .await;
-    let result = if let Ok(socket) = connect {
-        async {
-        let relay_executable = std::env::current_exe().map_err(|e|e.to_string())?;
-        let relay_image = RelayImage::read(&relay_executable);
-        let owner = Owner {version:1, desktop_pid, relay_pid:std::process::id() as i32, executor_pid:child_pid, relay_executable, relay_image, cli:profile.cli, codex_home:root};
-        let owner_path = control.join("blackbox-relay.json");
-        let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(owner_path).map_err(|e|e.to_string())?;
-        std::io::Write::write_all(&mut file, &serde_json::to_vec(&owner).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-        file.sync_all().map_err(|e|e.to_string())?;
-        tokio::select! {
-            result = relay(BufReader::new(tokio::io::stdin()), tokio::io::stdout(), socket) => result,
-            _ = term.recv() => Ok(()),
-            _ = tokio::signal::ctrl_c() => Ok(()),
-        }
-    }.await
-    } else {
-        Err(connect.err().unwrap())
+    let result = tokio::select! {
+        result = crate::codex_relay_transport::forward(BufReader::new(tokio::io::stdin()), tokio::io::stdout(), executor_io, listener) => result,
+        _ = term.recv() => Ok(()),
+        _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = wait_for_executor_exit(&owner) => Ok(()),
     };
-    // Signal only our child. The CLI drains its current work; do not kill it or
-    // start a replacement while the old executor still owns the private lock.
-    if child.try_wait().map_err(|e| e.to_string())?.is_none() {
-        unsafe {
-            libc::kill(child_pid, libc::SIGTERM);
-        }
-    }
-    child.wait().await.map_err(|e| e.to_string())?;
+    // EOF or a closed desktop connection stops only our original parent. Keep
+    // the lifetime lock until it has drained; PID reuse cannot target a stranger.
+    stop_owned_executor(&owner);
+    wait_for_executor_exit(&owner).await;
     drop(lock);
     result
+}
+
+#[cfg(target_os = "macos")]
+fn executor_is_parent(owner: &Owner) -> bool {
+    parent(owner.relay_pid) == Some(owner.executor_pid)
+        && crate::codex_queue::process_executable(owner.executor_pid).as_deref() == Some(&owner.cli)
+}
+#[cfg(target_os = "macos")]
+fn stop_owned_executor(owner: &Owner) {
+    if executor_is_parent(owner) {
+        unsafe {
+            libc::kill(owner.executor_pid, libc::SIGTERM);
+        }
+    }
+}
+#[cfg(target_os = "macos")]
+async fn wait_for_executor_exit(owner: &Owner) {
+    while executor_is_parent(owner) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[cfg(test)]
@@ -515,47 +662,53 @@ mod tests {
         a.iter().map(|x| x.to_string()).collect()
     }
     #[test]
-    fn ownership_requires_live_parent_chain_and_private_directory() {
+    fn ownership_requires_native_parent_and_private_directory() {
         use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("bb-relay-owner-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&root).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         let control = root.join("app-server-control");
         private_dir(&control).unwrap();
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("15")
-            .spawn()
-            .unwrap();
-        let pid = std::process::id() as i32;
-        let child_pid = child.id() as i32;
-        let cli = crate::codex_queue::process_executable(child_pid).unwrap();
-        let owner = Owner {
-            version: 1,
-            desktop_pid: pid,
-            relay_pid: pid,
-            executor_pid: child_pid,
+        let relay_pid = std::process::id() as i32;
+        let executor_pid = parent(relay_pid).unwrap();
+        let cli = crate::codex_queue::process_executable(executor_pid).unwrap();
+        let mut owner = Owner {
+            version: 3,
+            desktop_pid: executor_pid,
+            relay_pid,
+            executor_pid,
             relay_executable: std::env::current_exe().unwrap(),
             relay_image: None,
             cli: cli.clone(),
-            codex_home: root.clone(),
+            codex_home: root.into(),
         };
         let path = control.join("blackbox-relay.json");
         std::fs::write(&path, serde_json::to_vec(&owner).unwrap()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(owns_executor(&root, pid, &cli, Some(child_pid)));
-        assert!(!owns_executor(&root, pid, &cli, Some(pid)));
-        assert!(!owns_executor(&root, pid + 1, &cli, Some(child_pid)));
+        assert!(owns_executor(root, executor_pid, &cli, Some(relay_pid)));
+        assert!(!owns_executor(root, executor_pid, &cli, Some(executor_pid)));
         assert!(!owns_executor(
-            &root,
-            pid,
+            root,
+            executor_pid + 1,
+            &cli,
+            Some(relay_pid)
+        ));
+        assert!(!owns_executor(
+            root,
+            executor_pid,
             Path::new("/bin/other"),
-            Some(child_pid)
+            Some(relay_pid)
         ));
         std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(!owns_executor(&root, pid, &cli, Some(child_pid)));
+        assert!(!owns_executor(root, executor_pid, &cli, Some(relay_pid)));
         std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o700)).unwrap();
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(!owns_executor(&root, pid, &cli, Some(child_pid)));
+        // Old WebSocket executors cannot advertise native-tool compatibility.
+        owner.version = 1;
+        std::fs::write(&path, serde_json::to_vec(&owner).unwrap()).unwrap();
+        assert!(!owns_executor(root, executor_pid, &cli, Some(relay_pid)));
+        owner.version = 3;
+        owner.executor_pid = relay_pid;
+        std::fs::write(&path, serde_json::to_vec(&owner).unwrap()).unwrap();
+        assert!(!owns_executor(root, executor_pid, &cli, Some(relay_pid)));
     }
 
     #[test]
@@ -603,11 +756,10 @@ mod tests {
             "/new/runtime",
             "/new/cwd",
         ]);
-        let mut command = tokio::process::Command::new("/fixture/cli");
+        let mut command = std::process::Command::new("/fixture/cli");
         command.args(&upstream);
         add_runtime_options(&mut command, &profile, &upstream).unwrap();
         let result: Vec<_> = command
-            .as_std()
             .get_args()
             .map(|x| x.to_string_lossy().to_string())
             .collect();
